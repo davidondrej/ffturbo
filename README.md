@@ -55,3 +55,7 @@ make
 ```
 
 Run `./ffturbo --help` for prototype tuning flags.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
