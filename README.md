@@ -6,55 +6,67 @@ The goal of `ffturbo` is to be the fastest possible video re-encoding and re-ren
 
 Existing media tools leave most of an Apple Silicon chip idle during a transcode. FFmpeg picks either CPU or VideoToolbox, ignores the GPU for scaling, and bottlenecks hardware HEVC decoding through a synchronous wrapper.
 
-`ffturbo` splits a video across keyframes and drives every engine on the chip at the same time: the Media Engine hardware decoders, CPU decode threads, Metal GPU compute shaders, ARM64 NEON SIMD cores, hardware VideoToolbox encoders, and direct `libx264` workers.
+`ffturbo` splits a video across keyframes and drives every engine on the chip at the same time: Media Engine hardware decoders, CPU decode threads, Metal GPU compute shaders, ARM64 NEON SIMD cores, hardware VideoToolbox encoders, and direct `libx264` workers.
 
 ## How it works
 
-- Input MP4s are demuxed into independent GOPs on an atomic work-stealing queue so hardware and CPU workers stay balanced.
-- Hardware-decoded frames stay on `IOSurface` and scale on the Metal GPU with a cached `MTLBinaryArchive`.
-- CPU-decoded frames scale in L2 cache with hand-written ARM64 NEON 4-tap Lanczos2 intrinsics, avoiding GPU memory-pinning overhead.
-- Dual Media Engine VideoToolbox H.264 encoders and persistent zero-flush `libx264` workers encode GOPs in parallel.
-- Hardware and CPU H.264 streams use separate SPS IDs (`0` and `1`) inside one standard `avc1` `avcC` header so the output MP4 plays cleanly in QuickTime.
+- Input videos (MP4, MOV, MKV) are demuxed into independent GOPs on an atomic work-stealing queue so hardware and CPU workers stay balanced.
+- Same-resolution encodes pass hardware-decoded `IOSurface` frames straight to VideoToolbox with zero GPU dispatch and zero copy.
+- Exact 2x downscales (such as 4K to 1080p) run specialized Metal 9-tap Lanczos2 and L2-hot ARM64 NEON Lanczos2 kernels.
+- Arbitrary resolutions, crop/pad aspect changes, and 10-bit inputs run on parameterized Metal shaders and per-thread `libswscale`.
+- Dual Media Engine VideoToolbox encoders and persistent zero-flush `libx264` workers encode GOPs in parallel, merged into one QuickTime-compatible `avc1` MP4 via Dual-SPS `avcC` (or `hvc1` for HEVC).
 
-## Early prototype benchmark
+## Benchmarks (Apple M3 Max)
 
-Measured on an Apple M3 Max (16-core CPU, 40-core GPU, dual Media Engines) transcoding a 5m 30s 4K HEVC MP4 (9,890 frames) to 1080p H.264 with audio stream copy:
+Measured end-to-end on a 5m 30s 4K HEVC MP4 (803 MB, 9,890 frames, 3 AAC audio tracks copied, faststart MP4):
 
-- `ffmpeg` (`libx264 -preset slow -crf 20`): 39.4s (97.86 VMAF, 0.9943 SSIM)
-- `ffturbo` (4-pool prototype): 9.01s, 1,143 fps (97.86 VMAF, 0.9953 SSIM)
+- `ffmpeg` (`libx264 -preset slow -crf 20`, 4K to 1080p): 39.4s (251 fps, 97 MB, 97.86 VMAF)
+- `ffturbo --scale 1080p` (4-pool H.264): 8.64s (1,145 fps, 123 MB, 97.86 VMAF)
+- `ffturbo --crf 24` (same-res 4K H.264 compression): 23.6s (418 fps, 173 MB)
+- `ffturbo --codec hevc --crf 26` (same-res 4K HEVC compression): 50.4s (196 fps, 116 MB)
 
-All frames decoded cleanly in both FFmpeg and Apple AVFoundation.
+All outputs decode with zero errors in FFmpeg and Apple AVFoundation.
 
-## Status
+## Usage
 
-Early prototype. The current binary in `src/ffturbo.mm` validates the core 4-pool engine on 4K HEVC to 1080p H.264 MP4 transcoding.
+```sh
+# Same-resolution compression (keep original size and fps, reduce file size)
+ffturbo input.mp4 -o smaller.mp4 --crf 24
+ffturbo input.mp4 -o smaller.mp4 --codec hevc --crf 26
+ffturbo input.mp4 -o smaller.mp4 --bitrate 8M
 
-Planned next steps:
+# Scale by shorthand or dimensions
+ffturbo input.mp4 -o out.mp4 --scale 1080p
+ffturbo input.mp4 -o out.mp4 --scale 720p
+ffturbo input.mp4 -o out.mp4 --scale 1280:-2
 
-- Clean CLI interface for re-encoding, size reduction at native resolution, scaling, trimming, and remuxing
-- Dynamic resolution, pixel format, and codec support (H.264, HEVC, ProRes)
-- Hardware auto-tuning across M1, M2, M3, and M4 variants
-- Streaming MP4 muxing while final GOPs finish encoding
-- Reproducible benchmark and verification suite
+# Aspect ratio conversion (16:9 to 9:16 vertical)
+ffturbo input.mp4 -o vertical.mp4 --scale 1080x1920 --fit crop
+ffturbo input.mp4 -o letterbox.mp4 --scale 1080x1920 --fit pad
 
-## Requirements
+# Frame rate, audio, and engine controls
+ffturbo input.mp4 -o out.mp4 --fps 30 --audio aac
+ffturbo input.mp4 -o out.mp4 --mode vt
+ffturbo input.mp4 -o out.mp4 --mode x264 --preset medium
+```
 
-- macOS on Apple Silicon (arm64)
-- Xcode Command Line Tools (`clang++`)
-- Homebrew `ffmpeg` and `x264`
+Run `./ffturbo --help` for all options and worker tuning flags.
+
+## Build and test
+
+Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools (`clang++`), and Homebrew `ffmpeg` and `x264`:
 
 ```sh
 brew install ffmpeg x264
-```
-
-## Build and run
-
-```sh
 make
-./ffturbo input.mp4 output.mp4
+make test
 ```
 
-Run `./ffturbo --help` for prototype tuning flags.
+## Planned next
+
+- Fast cutting and trimming (`--trim`, `--cut`) with zero-reencode GOP passthrough
+- Streaming MP4 muxing while final GOPs finish encoding
+- Reproducible cross-chip benchmark suite (M1, M2, M3, M4)
 
 ## License
 

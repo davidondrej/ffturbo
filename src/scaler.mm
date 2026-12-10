@@ -1,0 +1,420 @@
+#import <Foundation/Foundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Metal/Metal.h>
+#include <arm_neon.h>
+
+extern "C" {
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+}
+
+#include "scaler.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+namespace ffturbo {
+
+struct ScaleParams {
+    uint32_t srcW, srcH, dstW, dstH;
+    float cropX, cropY, cropW, cropH;
+    uint32_t padX, padY, padW, padH;
+    uint32_t isFullRange, pad0;
+};
+
+struct MetalScaler::Impl {
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> pipe[2][2]{}; // [exact2x][target_nv12]
+    CVMetalTextureCacheRef texCache = nullptr;
+    Geometry geom;
+    bool full_range = false;
+    size_t alloc_bytes = 0;
+    std::mutex pool_mtx;
+    std::vector<id<MTLBuffer>> free_i420;
+    std::vector<CVPixelBufferRef> free_nv12;
+
+    ~Impl() {
+        for (auto p : free_nv12) if (p) CVPixelBufferRelease(p);
+        if (texCache) CFRelease(texCache);
+    }
+    id<MTLBuffer> acquire_i420() {
+        std::lock_guard<std::mutex> lk(pool_mtx);
+        if (!free_i420.empty()) { id<MTLBuffer> b = free_i420.back(); free_i420.pop_back(); return b; }
+        return [dev newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
+    }
+    CVPixelBufferRef acquire_nv12() {
+        std::lock_guard<std::mutex> lk(pool_mtx);
+        if (!free_nv12.empty()) { CVPixelBufferRef p = free_nv12.back(); free_nv12.pop_back(); return p; }
+        CVPixelBufferRef pb = nullptr;
+        OSType fmt = full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        NSDictionary* attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES };
+        CVPixelBufferCreate(kCFAllocatorDefault, geom.dst_w, geom.dst_h, fmt, (__bridge CFDictionaryRef)attrs, &pb);
+        return pb;
+    }
+};
+
+MetalScaler::MetalScaler() : impl_(std::make_unique<Impl>()) {}
+MetalScaler::~MetalScaler() = default;
+
+bool MetalScaler::init() {
+    auto& d = *impl_;
+    d.dev = MTLCreateSystemDefaultDevice();
+    if (!d.dev) return false;
+    d.queue = [d.dev newCommandQueue];
+    CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, d.dev, nullptr, &d.texCache);
+
+    NSString* src = @R"(
+#include <metal_stdlib>
+using namespace metal;
+
+constant bool kExact2x [[function_constant(0)]];
+struct ScaleParams {
+    uint srcW, srcH, dstW, dstH;
+    float cropX, cropY, cropW, cropH;
+    uint padX, padY, padW, padH;
+    uint isFullRange, pad0;
+};
+constexpr sampler lin(coord::pixel, filter::linear, address::clamp_to_edge);
+
+inline float sample_y(texture2d<float, access::sample> tex, constant ScaleParams& p, uint ox, uint oy) {
+    if (kExact2x) {
+        float sx = float(ox * 2), sy = float(oy * 2);
+        float c  = tex.sample(lin, float2(sx + 1.0f, sy + 1.0f)).r;
+        float t  = tex.sample(lin, float2(sx + 1.0f, sy - 0.5f)).r;
+        float b  = tex.sample(lin, float2(sx + 1.0f, sy + 2.5f)).r;
+        float l  = tex.sample(lin, float2(sx - 0.5f, sy + 1.0f)).r;
+        float r  = tex.sample(lin, float2(sx + 2.5f, sy + 1.0f)).r;
+        float tl = tex.sample(lin, float2(sx - 0.5f, sy - 0.5f)).r;
+        float tr = tex.sample(lin, float2(sx + 2.5f, sy - 0.5f)).r;
+        float bl = tex.sample(lin, float2(sx - 0.5f, sy + 2.5f)).r;
+        float br = tex.sample(lin, float2(sx + 2.5f, sy + 2.5f)).r;
+        return (324.0f * c - 18.0f * (t + b + l + r) + (tl + tr + bl + br)) * (1.0f / 256.0f);
+    }
+    if (ox < p.padX || ox >= p.padX + p.padW || oy < p.padY || oy >= p.padY + p.padH)
+        return p.isFullRange ? 0.0f : (16.0f / 255.0f);
+    float scaleX = p.cropW / float(p.padW), scaleY = p.cropH / float(p.padH);
+    float sx = p.cropX + (float(ox - p.padX) + 0.5f) * scaleX;
+    float sy = p.cropY + (float(oy - p.padY) + 0.5f) * scaleY;
+    if (scaleX > 1.35f || scaleY > 1.35f) {
+        float dx = scaleX * 0.25f, dy = scaleY * 0.25f;
+        return 0.25f * (tex.sample(lin, float2(sx - dx, sy - dy)).r + tex.sample(lin, float2(sx + dx, sy - dy)).r +
+                        tex.sample(lin, float2(sx - dx, sy + dy)).r + tex.sample(lin, float2(sx + dx, sy + dy)).r);
+    }
+    return tex.sample(lin, float2(sx, sy)).r;
+}
+
+inline float2 sample_uv(texture2d<float, access::sample> tex, constant ScaleParams& p, uint2 gid) {
+    if (kExact2x) return tex.sample(lin, float2(float(gid.x * 2) + 1.0f, float(gid.y * 2) + 1.0f)).rg;
+    uint cx = gid.x * 2, cy = gid.y * 2;
+    if (cx < p.padX || cx >= p.padX + p.padW || cy < p.padY || cy >= p.padY + p.padH)
+        return float2(128.0f / 255.0f);
+    float sx = p.cropX + (float(cx - p.padX) + 1.0f) * (p.cropW / float(p.padW));
+    float sy = p.cropY + (float(cy - p.padY) + 1.0f) * (p.cropH / float(p.padH));
+    return tex.sample(lin, float2(sx * 0.5f, sy * 0.5f)).rg;
+}
+
+kernel void scale_to_i420(texture2d<float, access::sample> inY [[texture(0)]],
+                          texture2d<float, access::sample> inUV [[texture(1)]],
+                          device uchar* outBuf [[buffer(0)]], constant ScaleParams& p [[buffer(1)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint halfW = p.dstW >> 1, halfH = p.dstH >> 1;
+    if (gid.x >= halfW || gid.y >= halfH) return;
+    for (uint dy = 0; dy < 2; dy++)
+        for (uint dx = 0; dx < 2; dx++) {
+            uint ox = gid.x * 2 + dx, oy = gid.y * 2 + dy;
+            outBuf[oy * p.dstW + ox] = uchar(clamp(sample_y(inY, p, ox, oy) * 255.0f + 0.5f, 0.0f, 255.0f));
+        }
+    float2 uv = sample_uv(inUV, p, gid);
+    uint cidx = gid.y * halfW + gid.x;
+    outBuf[p.dstW * p.dstH + cidx] = uchar(clamp(uv.x * 255.0f + 0.5f, 0.0f, 255.0f));
+    outBuf[p.dstW * p.dstH + halfW * halfH + cidx] = uchar(clamp(uv.y * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+kernel void scale_to_nv12(texture2d<float, access::sample> inY [[texture(0)]],
+                          texture2d<float, access::sample> inUV [[texture(1)]],
+                          texture2d<float, access::write> outY [[texture(2)]],
+                          texture2d<float, access::write> outUV [[texture(3)]],
+                          constant ScaleParams& p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= (p.dstW >> 1) || gid.y >= (p.dstH >> 1)) return;
+    for (uint dy = 0; dy < 2; dy++)
+        for (uint dx = 0; dx < 2; dx++) {
+            uint ox = gid.x * 2 + dx, oy = gid.y * 2 + dy;
+            outY.write(float4(clamp(sample_y(inY, p, ox, oy), 0.0f, 1.0f), 0, 0, 1), uint2(ox, oy));
+        }
+    float2 uv = sample_uv(inUV, p, gid);
+    outUV.write(float4(uv.x, uv.y, 0, 1), gid);
+}
+)";
+
+    NSError* err = nil;
+    id<MTLLibrary> lib = [d.dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return false;
+
+    NSURL* cacheURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"ffturbo_metal_v3.metallib"]];
+    MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+    bool had_cache = [[NSFileManager defaultManager] fileExistsAtPath:cacheURL.path];
+    if (had_cache) ad.url = cacheURL;
+    id<MTLBinaryArchive> archive = [d.dev newBinaryArchiveWithDescriptor:ad error:&err];
+
+    MTLComputePipelineDescriptor* descs[4]{};
+    for (int ex = 0; ex < 2; ex++) {
+        MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
+        bool flag = (ex == 1);
+        [fc setConstantValue:&flag type:MTLDataTypeBool atIndex:0];
+        for (int nv = 0; nv < 2; nv++) {
+            MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = [lib newFunctionWithName:(nv ? @"scale_to_nv12" : @"scale_to_i420") constantValues:fc error:&err];
+            if (archive) desc.binaryArchives = @[archive];
+            descs[ex * 2 + nv] = desc;
+            d.pipe[ex][nv] = [d.dev newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&err];
+            if (!d.pipe[ex][nv]) return false;
+        }
+    }
+    if (archive && !had_cache) {
+        for (auto desc : descs) [archive addComputePipelineFunctionsWithDescriptor:desc error:&err];
+        [archive serializeToURL:cacheURL error:&err];
+    }
+    return true;
+}
+
+void MetalScaler::configure(const Geometry& g, bool full_range) {
+    impl_->geom = g; impl_->full_range = full_range;
+    impl_->alloc_bytes = ((g.frame_bytes() + 4095) / 4096) * 4096;
+}
+void MetalScaler::release_i420(void* mtl_buf) {
+    if (!mtl_buf) return;
+    id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)mtl_buf;
+    std::lock_guard<std::mutex> lk(impl_->pool_mtx);
+    impl_->free_i420.push_back(b);
+}
+void MetalScaler::release_nv12(void* nv12_pb) {
+    if (!nv12_pb) return;
+    std::lock_guard<std::mutex> lk(impl_->pool_mtx);
+    impl_->free_nv12.push_back((CVPixelBufferRef)nv12_pb);
+}
+void MetalScaler::release_passthrough(void* nv12_pb) {
+    if (nv12_pb) CVPixelBufferRelease((CVPixelBufferRef)nv12_pb);
+}
+
+void* MetalScaler::pack_i420_to_nv12(const uint8_t* i420_base) {
+    const auto& g = impl_->geom;
+    CVPixelBufferRef pb = impl_->acquire_nv12();
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t* dstY = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t dstYs = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    for (int y = 0; y < g.dst_h; y++) memcpy(dstY + y * dstYs, i420_base + (size_t)y * g.dst_w, g.dst_w);
+
+    uint8_t* dstUV = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t dstUVs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    int hw = g.dst_w / 2, hh = g.dst_h / 2;
+    const uint8_t* srcU = i420_base + g.y_bytes(), *srcV = srcU + g.uv_bytes();
+    for (int y = 0; y < hh; y++) {
+        const uint8_t* u = srcU + (size_t)y * hw, *v = srcV + (size_t)y * hw;
+        uint8_t* d = dstUV + y * dstUVs;
+        int x = 0;
+        for (; x + 16 <= hw; x += 16) { uint8x16x2_t uv = {{ vld1q_u8(u + x), vld1q_u8(v + x) }}; vst2q_u8(d + x * 2, uv); }
+        for (; x < hw; x++) { d[x * 2] = u[x]; d[x * 2 + 1] = v[x]; }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return (void*)pb;
+}
+
+void MetalScaler::scale_nv12_gop_async(size_t gop_index, size_t frame_offset,
+                                       std::vector<std::pair<int64_t, CVPixelBufferRef>>&& in_frames,
+                                       bool target_nv12, std::function<void(ScaledGop&&)> on_done) {
+    auto& d = *impl_;
+    const auto& g = d.geom;
+    if (g.passthrough && target_nv12) {
+        ScaledGop sg; sg.gop_index = gop_index; sg.frame_offset = frame_offset; sg.is_nv12 = true;
+        sg.frames.resize(in_frames.size());
+        for (size_t i = 0; i < in_frames.size(); i++) {
+            sg.frames[i].pts = in_frames[i].first;
+            sg.frames[i].nv12_pb = (void*)in_frames[i].second;
+            sg.frames[i].passthrough_pb = true;
+        }
+        on_done(std::move(sg));
+        return;
+    }
+
+    @autoreleasepool {
+        auto sg = std::make_shared<ScaledGop>();
+        sg->gop_index = gop_index; sg->frame_offset = frame_offset; sg->is_nv12 = target_nv12;
+        sg->frames.resize(in_frames.size());
+        auto rawPtr = std::make_shared<std::vector<std::pair<int64_t, CVPixelBufferRef>>>(std::move(in_frames));
+        auto texRel = std::make_shared<std::vector<CVMetalTextureRef>>();
+        texRel->reserve(rawPtr->size() * (target_nv12 ? 4 : 2));
+
+        ScaleParams params{(uint32_t)g.src_w, (uint32_t)g.src_h, (uint32_t)g.dst_w, (uint32_t)g.dst_h,
+                           (float)g.crop_x, (float)g.crop_y, (float)g.crop_w, (float)g.crop_h,
+                           (uint32_t)g.pad_x, (uint32_t)g.pad_y, (uint32_t)g.pad_w, (uint32_t)g.pad_h,
+                           d.full_range ? 1u : 0u, 0u};
+
+        id<MTLCommandBuffer> cb = [d.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:d.pipe[g.exact_2x ? 1 : 0][target_nv12 ? 1 : 0]];
+        MTLSize grid = MTLSizeMake((NSUInteger)(g.dst_w / 2), (NSUInteger)(g.dst_h / 2), 1);
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+
+        for (size_t i = 0; i < rawPtr->size(); i++) {
+            CVPixelBufferRef pb = (*rawPtr)[i].second;
+            size_t pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb);
+            CVMetalTextureRef tY = nullptr, tUV = nullptr;
+            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, d.texCache, pb, nullptr, MTLPixelFormatR8Unorm, pw, ph, 0, &tY);
+            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, d.texCache, pb, nullptr, MTLPixelFormatRG8Unorm, pw / 2, ph / 2, 1, &tUV);
+            texRel->push_back(tY); texRel->push_back(tUV);
+            sg->frames[i].pts = (*rawPtr)[i].first;
+            [enc setTexture:CVMetalTextureGetTexture(tY) atIndex:0];
+            [enc setTexture:CVMetalTextureGetTexture(tUV) atIndex:1];
+
+            if (target_nv12) {
+                CVPixelBufferRef dstPB = d.acquire_nv12();
+                sg->frames[i].nv12_pb = (void*)dstPB;
+                CVMetalTextureRef dY = nullptr, dUV = nullptr;
+                CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, d.texCache, dstPB, nullptr, MTLPixelFormatR8Unorm, g.dst_w, g.dst_h, 0, &dY);
+                CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, d.texCache, dstPB, nullptr, MTLPixelFormatRG8Unorm, g.dst_w / 2, g.dst_h / 2, 1, &dUV);
+                texRel->push_back(dY); texRel->push_back(dUV);
+                [enc setTexture:CVMetalTextureGetTexture(dY) atIndex:2];
+                [enc setTexture:CVMetalTextureGetTexture(dUV) atIndex:3];
+                [enc setBytes:&params length:sizeof(params) atIndex:0];
+            } else {
+                id<MTLBuffer> dst = d.acquire_i420();
+                sg->frames[i].mtl_buf = (__bridge_retained void*)dst;
+                sg->frames[i].base = (uint8_t*)[dst contents];
+                [enc setBuffer:dst offset:0 atIndex:0];
+                [enc setBytes:&params length:sizeof(params) atIndex:1];
+            }
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        }
+        [enc endEncoding];
+
+        auto cbFn = std::make_shared<std::function<void(ScaledGop&&)>>(std::move(on_done));
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+            for (auto t : *texRel) if (t) CFRelease(t);
+            for (auto& pr : *rawPtr) CVPixelBufferRelease(pr.second);
+            (*cbFn)(std::move(*sg));
+        }];
+        [cb commit];
+    }
+}
+
+// --- CpuScaler ---
+
+CpuScaler::CpuScaler(const Geometry& g, bool full_range) : g_(g), full_range_(full_range) {
+    if (g_.exact_2x) for (int i = 0; i < 4; i++) hbuf_[i].resize((size_t)g_.dst_w + 16);
+}
+CpuScaler::~CpuScaler() { if (sws_) sws_freeContext(sws_); }
+
+void CpuScaler::neon_downscale_2x_i420(const AVFrame* src, uint8_t* dstBase) {
+    const int dstW = g_.dst_w, dstH = g_.dst_h, srcW = g_.src_w, srcH = g_.src_h, hw = dstW / 2, hh = dstH / 2;
+    uint8_t* dstY = dstBase, *dstU = dstBase + g_.y_bytes(), *dstV = dstU + g_.uv_bytes();
+    const uint8_t* srcY = src->data[0]; const int ys = src->linesize[0];
+
+    auto hpass = [&](int sy, int16_t* dstRow) {
+        const uint8_t* r = srcY + (size_t)std::clamp(sy, 0, srcH - 1) * ys;
+        dstRow[0] = (int16_t)(9 * ((int)r[0] + (int)r[1]) - ((int)r[0] + (int)r[2]));
+        int ox = 1;
+        for (; ox < dstW - 16; ox += 16) {
+            uint8x16x2_t pm = vld2q_u8(r + ox * 2 - 1), pp = vld2q_u8(r + ox * 2 + 1);
+            int16x8_t ml = vreinterpretq_s16_u16(vaddl_u8(vget_low_u8(pm.val[1]), vget_low_u8(pp.val[0])));
+            int16x8_t ol = vreinterpretq_s16_u16(vaddl_u8(vget_low_u8(pm.val[0]), vget_low_u8(pp.val[1])));
+            vst1q_s16(dstRow + ox, vsubq_s16(vaddq_s16(vshlq_n_s16(ml, 3), ml), ol));
+            int16x8_t mh = vreinterpretq_s16_u16(vaddl_u8(vget_high_u8(pm.val[1]), vget_high_u8(pp.val[0])));
+            int16x8_t oh = vreinterpretq_s16_u16(vaddl_u8(vget_high_u8(pm.val[0]), vget_high_u8(pp.val[1])));
+            vst1q_s16(dstRow + ox + 8, vsubq_s16(vaddq_s16(vshlq_n_s16(mh, 3), mh), oh));
+        }
+        for (; ox < dstW; ox++) {
+            int sx = ox * 2;
+            dstRow[ox] = (int16_t)(9 * ((int)r[std::clamp(sx, 0, srcW - 1)] + (int)r[std::clamp(sx + 1, 0, srcW - 1)])
+                                   - ((int)r[std::clamp(sx - 1, 0, srcW - 1)] + (int)r[std::clamp(sx + 2, 0, srcW - 1)]));
+        }
+    };
+
+    hpass(-1, hbuf_[0].data()); hpass(0, hbuf_[1].data());
+    for (int oy = 0; oy < dstH; oy++) {
+        int sy = oy * 2;
+        hpass(sy + 1, hbuf_[(sy + 2) & 3].data()); hpass(sy + 2, hbuf_[(sy + 3) & 3].data());
+        const int16_t *w0 = hbuf_[(sy + 0) & 3].data(), *w1 = hbuf_[(sy + 1) & 3].data(),
+                      *w2 = hbuf_[(sy + 2) & 3].data(), *w3 = hbuf_[(sy + 3) & 3].data();
+        uint8_t* out = dstY + (size_t)oy * dstW;
+        int ox = 0;
+        for (; ox + 16 <= dstW; ox += 16) {
+            auto v8 = [&](int o) {
+                int16x8_t m = vaddq_s16(vld1q_s16(w1 + o), vld1q_s16(w2 + o));
+                int16x8_t e = vaddq_s16(vld1q_s16(w0 + o), vld1q_s16(w3 + o));
+                int32x4_t s0 = vsubq_s32(vmull_n_s16(vget_low_s16(m), 9), vmovl_s16(vget_low_s16(e)));
+                int32x4_t s1 = vsubq_s32(vmull_n_s16(vget_high_s16(m), 9), vmovl_s16(vget_high_s16(e)));
+                return vcombine_u16(vqshrun_n_s32(vaddq_s32(s0, vdupq_n_s32(128)), 8),
+                                    vqshrun_n_s32(vaddq_s32(s1, vdupq_n_s32(128)), 8));
+            };
+            vst1q_u8(out + ox, vcombine_u8(vqmovn_u16(v8(ox)), vqmovn_u16(v8(ox + 8))));
+        }
+        for (; ox < dstW; ox++)
+            out[ox] = (uint8_t)std::clamp((9 * ((int)w1[ox] + (int)w2[ox]) - ((int)w0[ox] + (int)w3[ox]) + 128) >> 8, 0, 255);
+    }
+
+    for (int pl = 0; pl < 2; pl++) {
+        const uint8_t* sp = src->data[pl + 1]; const int ss = src->linesize[pl + 1];
+        uint8_t* dp = pl ? dstV : dstU;
+        for (int oy = 0; oy < hh; oy++) {
+            const uint8_t *r0 = sp + (size_t)(oy * 2) * ss, *r1 = r0 + ss;
+            uint8_t* out = dp + (size_t)oy * hw;
+            int ox = 0;
+            for (; ox + 16 <= hw; ox += 16) {
+                uint8x16x2_t a0 = vld2q_u8(r0 + ox * 2), a1 = vld2q_u8(r1 + ox * 2);
+                uint16x8_t lo = vaddq_u16(vaddl_u8(vget_low_u8(a0.val[0]), vget_low_u8(a0.val[1])),
+                                          vaddl_u8(vget_low_u8(a1.val[0]), vget_low_u8(a1.val[1])));
+                uint16x8_t hi = vaddq_u16(vaddl_u8(vget_high_u8(a0.val[0]), vget_high_u8(a0.val[1])),
+                                          vaddl_u8(vget_high_u8(a1.val[0]), vget_high_u8(a1.val[1])));
+                vst1q_u8(out + ox, vcombine_u8(vrshrn_n_u16(lo, 2), vrshrn_n_u16(hi, 2)));
+            }
+            for (; ox < hw; ox++) out[ox] = (uint8_t)((r0[ox*2] + r0[ox*2+1] + r1[ox*2] + r1[ox*2+1] + 2) >> 2);
+        }
+    }
+}
+
+void CpuScaler::scale_to_i420(const AVFrame* src, uint8_t* dstBase) {
+    bool is_i420 = (src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P);
+    if (g_.passthrough && is_i420 && src->width == g_.src_w && src->height == g_.src_h) {
+        int hw = g_.dst_w / 2, hh = g_.dst_h / 2;
+        uint8_t *dU = dstBase + g_.y_bytes(), *dV = dU + g_.uv_bytes();
+        for (int y = 0; y < g_.dst_h; y++) memcpy(dstBase + (size_t)y * g_.dst_w, src->data[0] + (size_t)y * src->linesize[0], g_.dst_w);
+        for (int y = 0; y < hh; y++) {
+            memcpy(dU + (size_t)y * hw, src->data[1] + (size_t)y * src->linesize[1], hw);
+            memcpy(dV + (size_t)y * hw, src->data[2] + (size_t)y * src->linesize[2], hw);
+        }
+        return;
+    }
+    if (g_.exact_2x && is_i420 && src->width == g_.src_w && src->height == g_.src_h) { neon_downscale_2x_i420(src, dstBase); return; }
+
+    if (g_.pad_w != g_.dst_w || g_.pad_h != g_.dst_h) {
+        memset(dstBase, full_range_ ? 0 : 16, g_.y_bytes());
+        memset(dstBase + g_.y_bytes(), 128, g_.uv_bytes() * 2);
+    }
+    int cw = std::min(g_.crop_w, src->width - g_.crop_x), ch = std::min(g_.crop_h, src->height - g_.crop_y);
+    if (!sws_ || sws_fmt_ != src->format || sws_w_ != cw || sws_h_ != ch) {
+        sws_ = sws_getCachedContext(sws_, cw, ch, (AVPixelFormat)src->format, g_.pad_w, g_.pad_h, AV_PIX_FMT_YUV420P, SWS_BICUBIC, nullptr, nullptr, nullptr);
+        sws_fmt_ = src->format; sws_w_ = cw; sws_h_ = ch;
+    }
+
+    const uint8_t* srcData[4]{};
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get((AVPixelFormat)src->format);
+    for (int p = 0; p < 4 && src->data[p]; p++) {
+        int sx = (p == 1 || p == 2) && desc ? desc->log2_chroma_w : 0;
+        int sy = (p == 1 || p == 2) && desc ? desc->log2_chroma_h : 0;
+        int step = 1;
+        if (desc) for (int c = 0; c < desc->nb_components; c++) if (desc->comp[c].plane == p) { step = desc->comp[c].step; break; }
+        srcData[p] = src->data[p] + (size_t)(g_.crop_y >> sy) * src->linesize[p] + (size_t)(g_.crop_x >> sx) * step;
+    }
+    int hw = g_.dst_w / 2;
+    uint8_t* dstData[4] = {
+        dstBase + (size_t)g_.pad_y * g_.dst_w + g_.pad_x,
+        dstBase + g_.y_bytes() + (size_t)(g_.pad_y / 2) * hw + (g_.pad_x / 2),
+        dstBase + g_.y_bytes() + g_.uv_bytes() + (size_t)(g_.pad_y / 2) * hw + (g_.pad_x / 2), nullptr
+    };
+    int dstStride[4] = { g_.dst_w, hw, hw, 0 };
+    sws_scale(sws_, srcData, src->linesize, 0, ch, dstData, dstStride);
+}
+
+} // namespace ffturbo
