@@ -22,6 +22,9 @@ Measured end-to-end on a 5m 30s 4K HEVC MP4 (803 MB, 9,890 frames, 3 AAC audio t
 
 - `ffmpeg` (`libx264 -preset slow -crf 20`, 4K to 1080p): 39.4s (251 fps, 97 MB, 97.86 VMAF)
 - `ffturbo --scale 1080p` (4-pool H.264): 8.64s (1,145 fps, 123 MB, 97.86 VMAF)
+- `ffturbo --trim ... --cut ... --scale 1080p` (4K trim + 2 cuts + 1080p + 3 sample-trimmed AAC tracks): 7.28s (1,061 fps, 84 MB)
+- `ffturbo --trim ... --cut ...` (smart H.264 passthrough, 128 copied / 6 boundary GOPs, 3 AAC tracks): 1.98s (3,881 fps)
+- `ffturbo --trim ... --cut ... --fast-cut` (4K HEVC keyframe stream copy): 0.30s (19,054 fps)
 - `ffturbo --crf 24` (same-res 4K H.264 compression): 23.6s (418 fps, 173 MB)
 - `ffturbo --codec hevc --crf 26` (same-res 4K HEVC compression): 50.4s (196 fps, 116 MB)
 
@@ -44,6 +47,12 @@ ffturbo input.mp4 -o out.mp4 --scale 1280:-2
 ffturbo input.mp4 -o vertical.mp4 --scale 1080x1920 --fit crop
 ffturbo input.mp4 -o letterbox.mp4 --scale 1080x1920 --fit pad
 
+# Trim and cut (smart GOP passthrough on H.264, exact audio sync)
+ffturbo input.mp4 -o trimmed.mp4 --trim 0:02.5-5:20
+ffturbo input.mp4 -o edited.mp4 --cut 0:12-0:45,2:10-2:30
+ffturbo input.mp4 -o fast.mp4 --trim 0:10-2:00 --fast-cut
+ffturbo input.mp4 -o cut1080.mp4 --trim 0:02-5:25 --cut 1:10-1:45 --scale 1080p
+
 # Frame rate, audio, and engine controls
 ffturbo input.mp4 -o out.mp4 --fps 30 --audio aac
 ffturbo input.mp4 -o out.mp4 --mode vt
@@ -64,7 +73,6 @@ make test
 
 ## Planned next
 
-- Fast cutting and trimming (`--trim`, `--cut`) with zero-reencode GOP passthrough
 - Streaming MP4 muxing while final GOPs finish encoding
 - Reproducible cross-chip benchmark suite (M1, M2, M3, M4)
 

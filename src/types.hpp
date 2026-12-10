@@ -15,6 +15,7 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ffturbo {
@@ -28,6 +29,14 @@ enum class FitMode    { Contain, Crop, Pad };
 enum class OutCodec   { H264, HEVC };
 enum class EngineMode { Turbo, X264, VT };
 enum class AudioMode  { Copy, AAC, None };
+enum class GopAction  { Drop, Copy, Reencode };
+
+struct TimeRange { double start_s = 0.0, end_s = -1.0; }; // end_s < 0 means end-of-file
+
+struct KeepRange {
+    int64_t start_us = 0, end_us = 0;   // relative to video start (first_pts)
+    int64_t out_offset_us = 0;          // cumulative output timeline offset
+};
 
 struct Config {
     std::string in_path, out_path, scale_spec, preset = "ultrafast";
@@ -36,18 +45,26 @@ struct Config {
     EngineMode mode = EngineMode::Turbo;
     AudioMode audio = AudioMode::Copy;
     int crf = 21;
-    bool crf_set = false;
+    bool crf_set = false, codec_set = false, mode_set = false, preset_set = false, audio_set = false;
     int64_t bitrate_bps = 0;
     double target_fps = 0.0;
+    double trim_start_s = 0.0, trim_end_s = -1.0;
+    std::vector<TimeRange> cuts;
+    bool fast_cut = false;
     int dec_workers = 0, dec_threads = 0, enc_workers = 0, vt_encoders = -1;
     bool overwrite = false, quiet = false, stats = false, show_help = false;
+
+    bool has_edits() const { return trim_start_s > 0.0 || trim_end_s >= 0.0 || !cuts.empty(); }
+    bool wants_reencode() const {
+        return !scale_spec.empty() || crf_set || bitrate_bps > 0 || target_fps > 0.0 || codec_set || mode_set || preset_set;
+    }
 };
 
 struct VideoInfo {
     int width = 0, height = 0;
     AVCodecID codec_id = AV_CODEC_ID_NONE;
     AVRational time_base{1, 30000}, fps{30, 1};
-    int64_t frame_dur_ticks = 1000, first_pts = 0;
+    int64_t frame_dur_ticks = 1000, first_pts = 0, duration_us = 0;
     int color_primaries = AVCOL_PRI_UNSPECIFIED, color_trc = AVCOL_TRC_UNSPECIFIED;
     int color_space = AVCOL_SPC_UNSPECIFIED, color_range = AVCOL_RANGE_MPEG;
     size_t max_gop_frames = 60;
@@ -66,7 +83,34 @@ struct Geometry {
     size_t frame_bytes() const { return y_bytes() + uv_bytes() * 2; }
 };
 
-struct Gop { size_t index = 0, start_idx = 0, end_idx = 0, frame_offset = 0; int64_t start_pts = 0, end_pts = 0; };
+struct Gop {
+    size_t index = 0, start_idx = 0, end_idx = 0, frame_offset = 0;
+    int64_t start_pts = 0, end_pts = 0;
+    int64_t start_us = 0, end_us = 0;
+    GopAction action = GopAction::Reencode;
+    int copy_seg = -1;
+};
+
+struct Timeline {
+    std::vector<KeepRange> keep;
+    bool active = false;
+    bool smart_passthrough = false;
+    bool stream_copy_only = false;
+    int x264_sps_id = 0;
+    std::vector<size_t> decode_gops; // GOP indices needing decode + re-encode
+
+    // Returns kept segment index (>= 0) and output microsecond timestamp, or -1 if dropped
+    int map_us(int64_t rel_us, int64_t& out_us) const {
+        if (!active) { out_us = rel_us; return 0; }
+        for (size_t i = 0; i < keep.size(); i++) {
+            if (rel_us >= keep[i].start_us && rel_us < keep[i].end_us) {
+                out_us = keep[i].out_offset_us + (rel_us - keep[i].start_us);
+                return (int)i;
+            }
+        }
+        return -1;
+    }
+};
 
 struct ScaledFrame {
     void* mtl_buf = nullptr;
@@ -74,6 +118,7 @@ struct ScaledFrame {
     uint8_t* base = nullptr;
     int64_t pts = 0;
     bool passthrough_pb = false;
+    bool force_key = false;
 };
 
 struct ScaledGop {
@@ -84,7 +129,8 @@ struct ScaledGop {
 };
 
 struct EncodedPacket { std::vector<uint8_t> data; int64_t pts = 0, dts = 0, duration = 0; int flags = 0; };
-struct EncodedGop    { std::vector<EncodedPacket> pkts; std::vector<uint8_t> extradata; bool from_vt = false; };
+struct EncodedGop    { std::vector<EncodedPacket> pkts; std::vector<uint8_t> extradata; bool from_vt = false; bool copied = false; };
+struct EncodedAudio  { int in_stream = -1; AVRational time_base{1, 48000}; AVCodecParameters* par = nullptr; std::vector<EncodedPacket> pkts; ~EncodedAudio() { if (par) avcodec_parameters_free(&par); } };
 struct AvccParts     { uint8_t profile = 0x64, compat = 0x00, level = 0x28; std::vector<std::vector<uint8_t>> sps, pps; };
 
 struct DemuxedMedia {
@@ -103,6 +149,7 @@ struct Pipeline {
     const Config& cfg;
     const DemuxedMedia& media;
     const Geometry& geom;
+    const Timeline& tl;
     MetalScaler& metal;
 
     std::atomic<size_t> decode_next{0};
@@ -120,8 +167,8 @@ struct Pipeline {
     double t_proc0 = 0;
     std::atomic<double> t_hw_end{0}, t_dec_end{0};
 
-    Pipeline(const Config& c, const DemuxedMedia& m, const Geometry& g, MetalScaler& ms)
-        : cfg(c), media(m), geom(g), metal(ms), encoded_gops(m.gops.size()) {}
+    Pipeline(const Config& c, const DemuxedMedia& m, const Geometry& g, const Timeline& t, MetalScaler& ms)
+        : cfg(c), media(m), geom(g), tl(t), metal(ms), encoded_gops(m.gops.size()) {}
 
     size_t max_queue_gops() const {
         size_t gop_bytes = std::max<size_t>(1, std::min<size_t>(media.vinfo.max_gop_frames, 90) * geom.frame_bytes());
@@ -148,18 +195,23 @@ struct Pipeline {
 bool parse_cli(int argc, char** argv, Config& cfg, std::string& err);
 void print_usage(FILE* out);
 bool resolve_geometry(const Config& cfg, const VideoInfo& vi, Geometry& g, std::string& err);
-void auto_tune(Config& cfg, const VideoInfo& vi, const Geometry& g);
+bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err);
+void auto_tune(Config& cfg, const VideoInfo& vi, const Geometry& g, const Timeline& tl);
 
 bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err);
-bool mux_output(const Config& cfg, const DemuxedMedia& m, const Geometry& g,
+void populate_copied_gops(const DemuxedMedia& m, const Timeline& tl, std::vector<EncodedGop>& encoded_gops);
+std::vector<std::unique_ptr<EncodedAudio>> transcode_audio_tracks(const Config& cfg, const DemuxedMedia& m, const Timeline& tl);
+bool mux_output(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl,
                 const std::vector<EncodedGop>& encoded_gops, const AvccParts& x264_parts,
+                const std::vector<std::unique_ptr<EncodedAudio>>& encoded_audio,
                 int64_t& total_vframes, std::string& err);
 
 void run_hw_decoder(Pipeline& p);
 void run_cpu_decoder(Pipeline& p);
 void run_vt_encoder(Pipeline& p);
-void run_x264_encoder(Pipeline& p, bool dual_sps);
+void run_x264_encoder(Pipeline& p, int sps_id);
 AvccParts parse_avcc(const std::vector<uint8_t>& d);
 std::vector<uint8_t> build_avcc_box(const AvccParts& a, const AvccParts& b);
+int pick_unused_h264_sps_id(const uint8_t* avcc_data, size_t avcc_size);
 
 } // namespace ffturbo

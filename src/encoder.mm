@@ -62,6 +62,25 @@ std::vector<uint8_t> build_avcc_box(const AvccParts& a, const AvccParts& b) {
     return out;
 }
 
+int pick_unused_h264_sps_id(const uint8_t* avcc_data, size_t avcc_size) {
+    AvccParts parts = parse_avcc(std::vector<uint8_t>(avcc_data, avcc_data + avcc_size));
+    uint32_t used = 0;
+    for (const auto& sps : parts.sps) {
+        if (sps.size() <= 4) continue;
+        // Read unsigned Exp-Golomb ue(v) seq_parameter_set_id at bit 0 of byte 4
+        size_t bit = 32, total = sps.size() * 8;
+        auto get_bit = [&]() -> int { int v = (sps[bit >> 3] >> (7 - (bit & 7))) & 1; bit++; return v; };
+        int zeros = 0;
+        while (bit < total && get_bit() == 0 && zeros < 16) zeros++;
+        uint32_t id = 0;
+        for (int i = 0; i < zeros && bit < total; i++) id = (id << 1) | (uint32_t)get_bit();
+        id = ((1u << zeros) - 1u) + id;
+        if (id < 32) used |= (1u << id);
+    }
+    for (int id = 1; id < 32; id++) if (!(used & (1u << id))) return id;
+    return 1;
+}
+
 static float crf_to_vt_quality(int crf, bool hevc) {
     float q = hevc ? (0.62f + (23 - crf) * 0.024f) : (0.66f + (21 - crf) * 0.025f);
     return std::clamp(q, 0.15f, 0.95f);
@@ -221,7 +240,7 @@ void run_vt_encoder(Pipeline& p) {
             auto* fr = new VtFrameRef{sg.gop_index, sg.frames[i].pts, sg.frames[i].nv12_pb, sg.frames[i].passthrough_pb};
             OSStatus est = VTCompressionSessionEncodeFrame(
                 esess, (CVPixelBufferRef)sg.frames[i].nv12_pb, pts, dur,
-                (i == 0) ? (__bridge CFDictionaryRef)forceKey : nullptr, fr, nullptr);
+                (i == 0 || sg.frames[i].force_key) ? (__bridge CFDictionaryRef)forceKey : nullptr, fr, nullptr);
             if (est != noErr) {
                 if (fr->pass) p.metal.release_passthrough(fr->pb); else p.metal.release_nv12(fr->pb);
                 delete fr;
@@ -247,7 +266,7 @@ struct DirectX264Worker {
     std::vector<GopMeta> gop_metas;
     std::vector<FrameTag> tags;
 
-    bool init(const Config& cfg, const Geometry& g, const VideoInfo& vi, bool dual_sps) {
+    bool init(const Config& cfg, const Geometry& g, const VideoInfo& vi, int sps_id) {
         x264_param_t param;
         x264_param_default_preset(&param, cfg.preset.c_str(), nullptr);
         AVRational fps = (cfg.target_fps > 0.0) ? av_d2q(cfg.target_fps, 100000) : vi.fps;
@@ -288,7 +307,7 @@ struct DirectX264Worker {
         param.vui.i_transfer  = (vi.color_trc != AVCOL_TRC_UNSPECIFIED) ? vi.color_trc : 1;
         param.vui.i_colmatrix = (vi.color_space != AVCOL_SPC_UNSPECIFIED) ? vi.color_space : 1;
         param.vui.b_fullrange = (vi.color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-        if (dual_sps) param.i_sps_id = 1;
+        param.i_sps_id = sps_id;
 
         if (cfg.preset == "ultrafast") {
             // Proven high-throughput quality tuning: CABAC + Deblock + AQ + MB-Tree + B2
@@ -381,7 +400,7 @@ struct DirectX264Worker {
             pic_in.img.plane[1] = sg.frames[i].base + y_bytes;
             pic_in.img.plane[2] = sg.frames[i].base + y_bytes + uv_bytes;
             pic_in.i_pts = s;
-            pic_in.i_type = (i == 0) ? X264_TYPE_IDR : X264_TYPE_AUTO;
+            pic_in.i_type = (i == 0 || sg.frames[i].force_key) ? X264_TYPE_IDR : X264_TYPE_AUTO;
 
             x264_nal_t* nals = nullptr; int nnal = 0;
             int sz = x264_encoder_encode(enc, &nals, &nnal, &pic_in, &pic_out);
@@ -403,10 +422,10 @@ struct DirectX264Worker {
     ~DirectX264Worker() { if (enc) x264_encoder_close(enc); }
 };
 
-void run_x264_encoder(Pipeline& p, bool dual_sps) {
+void run_x264_encoder(Pipeline& p, int sps_id) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     DirectX264Worker x264;
-    if (!x264.init(p.cfg, p.geom, p.media.vinfo, dual_sps)) return;
+    if (!x264.init(p.cfg, p.geom, p.media.vinfo, sps_id)) return;
     {
         std::lock_guard<std::mutex> lk(p.hdr_mtx);
         if (p.shared_x264_parts.sps.empty()) p.shared_x264_parts = x264.headerParts;

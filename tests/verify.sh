@@ -84,6 +84,26 @@ ffmpeg -v error -y -display_rotation:v:0 90 -i "$TMP/in_1080_h264.mp4" -c copy "
 # 6. MKV with Opus audio (tests MP4 auto-AAC fallback)
 ffmpeg -v error -y -i "$TMP/in_1080_h264.mp4" -c:v copy -c:a libopus -b:a 96k "$TMP/in_opus.mkv"
 
+# 7. 10s (5 GOPs) 720p H.264 + AAC for cutting, smart-passthrough, and A/V sync tests
+ffmpeg -v error -y -f lavfi -i testsrc2=size=1280x720:rate=30:duration=10 \
+  -f lavfi -i sine=frequency=440:duration=10 \
+  -c:v libx264 -preset ultrafast -g 60 -keyint_min 60 -sc_threshold 0 -pix_fmt yuv420p -c:a aac -b:a 128k "$TMP/in_10s_h264.mp4"
+
+check_duration() {
+  local f="$1" exp_s="$2" tol_s="${3:-0.12}"
+  local vd ad
+  vd="$(ffprobe -v error -select_streams v:0 -show_entries stream=duration -of csv=p=0 "$f")"
+  ad="$(ffprobe -v error -select_streams a:0 -show_entries stream=duration -of csv=p=0 "$f")"
+  python3 - "$f" "$vd" "$ad" "$exp_s" "$tol_s" << 'PY'
+import sys
+f, vd, ad, exp, tol = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+if abs(vd - exp) > tol or abs(ad - exp) > tol or abs(vd - ad) > tol:
+    print(f"FAIL [duration/sync] {f}: video={vd:.3f}s audio={ad:.3f}s expected={exp:.3f}s (tol={tol}s)")
+    sys.exit(1)
+PY
+  PASS=$((PASS + 1))
+}
+
 echo "Running ffturbo test matrix..."
 
 # T1: Same-res H.264 compression + CRF monotonicity
@@ -185,6 +205,44 @@ if "$BIN" "$TMP/in_1080_h264.mp4" -o "$TMP/t10_none.mp4" -q 2>/dev/null; then
 else
   PASS=$((PASS + 1))
 fi
+
+# T12: Smart H.264 passthrough (trim + middle cut, interior GOPs copied + boundary Dual-SPS)
+t12_out="$("$BIN" "$TMP/in_10s_h264.mp4" -o "$TMP/t12_smart.mp4" --trim 0:00.5-0:09.5 --cut 0:03.2-0:05.7 --stats -y)"
+check_decode "$TMP/t12_smart.mp4" 1280 720 h264 1
+check_quicktime "$TMP/t12_smart.mp4"
+check_duration "$TMP/t12_smart.mp4" 6.50 0.12
+if ! grep -q "smart-cut" <<< "$t12_out" || ! grep -q "Copy 1" <<< "$t12_out"; then
+  echo "FAIL [smart-cut stats] expected smart-cut with copied interior GOP: $t12_out"; FAIL=$((FAIL + 1))
+else
+  PASS=$((PASS + 1))
+fi
+
+# T13: Multi-range middle cuts (including cut inside a single GOP)
+"$BIN" "$TMP/in_10s_h264.mp4" -o "$TMP/t13_multi.mp4" --cut 0:00.5-0:01.5,0:04.0-0:06.0,0:08.5-0:09.5 -y -q
+check_decode "$TMP/t13_multi.mp4" 1280 720 h264 1
+check_quicktime "$TMP/t13_multi.mp4"
+check_duration "$TMP/t13_multi.mp4" 6.00 0.12
+
+# T14: --fast-cut lossless stream copy on 4K HEVC
+t14_out="$("$BIN" "$TMP/in_4k_hevc.mp4" -o "$TMP/t14_fast.mp4" --trim 0:01-0:03 --fast-cut --stats -y)"
+check_decode "$TMP/t14_fast.mp4" 3840 2160 hevc 1
+check_quicktime "$TMP/t14_fast.mp4"
+if ! grep -q "stream-copy" <<< "$t14_out"; then
+  echo "FAIL [fast-cut mode] expected stream-copy: $t14_out"; FAIL=$((FAIL + 1))
+else
+  PASS=$((PASS + 1))
+fi
+
+# T15: Frame-exact cut + scale combined on 4K HEVC
+"$BIN" "$TMP/in_4k_hevc.mp4" -o "$TMP/t15_cut_scale.mp4" --start 0:00.5 --cut 0:01.5-0:02.5 --scale 720p -y -q
+check_decode "$TMP/t15_cut_scale.mp4" 1280 720 h264 1
+check_quicktime "$TMP/t15_cut_scale.mp4"
+check_duration "$TMP/t15_cut_scale.mp4" 2.50 0.12
+
+# T16: Explicit --audio copy with trim + cut
+"$BIN" "$TMP/in_10s_h264.mp4" -o "$TMP/t16_acopy.mp4" --trim 0:01-0:08 --cut 0:03-0:05 --audio copy -y -q
+check_decode "$TMP/t16_acopy.mp4" 1280 720 h264 1
+check_duration "$TMP/t16_acopy.mp4" 5.00 0.15
 
 echo "=== verify.sh: $PASS passed, $FAIL failed ==="
 (( FAIL == 0 ))

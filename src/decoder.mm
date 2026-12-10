@@ -75,6 +75,30 @@ static void resample_gop_fps(std::vector<std::pair<int64_t, T>>& frames,
     frames.swap(out);
 }
 
+// Filter frames to kept timeline segments, remap PTS to compacted output timeline, and mark cut seams
+template <typename T, typename ReleaseFn>
+static void filter_remap_gop(std::vector<std::pair<int64_t, T>>& frames, std::vector<bool>& force_keys,
+                             const Timeline& tl, const VideoInfo& vi, ReleaseFn release_fn) {
+    force_keys.assign(frames.size(), false);
+    if (!tl.active) return;
+    std::vector<std::pair<int64_t, T>> kept;
+    std::vector<bool> fk;
+    kept.reserve(frames.size()); fk.reserve(frames.size());
+    int prev_seg = -1;
+    for (auto& pr : frames) {
+        int64_t rel_us = av_rescale_q(pr.first - vi.first_pts, vi.time_base, {1, 1000000});
+        int64_t out_us = 0;
+        int seg = tl.map_us(rel_us, out_us);
+        if (seg < 0) { release_fn(pr.second); continue; }
+        int64_t new_pts = av_rescale_q(out_us, {1, 1000000}, vi.time_base);
+        kept.emplace_back(new_pts, pr.second);
+        fk.push_back(prev_seg >= 0 && seg != prev_seg);
+        prev_seg = seg;
+    }
+    frames.swap(kept);
+    force_keys.swap(fk);
+}
+
 void run_hw_decoder(Pipeline& p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     const AVCodecParameters* vpar = p.media.in_fmt->streams[p.media.vidx]->codecpar;
@@ -139,8 +163,18 @@ void run_hw_decoder(Pipeline& p) {
                                  [](CVPixelBufferRef pb) { CVPixelBufferRetain(pb); },
                                  [](CVPixelBufferRef pb) { CVPixelBufferRelease(pb); });
             }
+            std::vector<bool> fkeys;
+            filter_remap_gop(completed, fkeys, c->p->tl, c->p->media.vinfo,
+                             [](CVPixelBufferRef pb) { CVPixelBufferRelease(pb); });
+            if (completed.empty()) {
+                c->inflight_hw->fetch_sub(1, std::memory_order_relaxed);
+                c->p->q_cv.notify_all();
+                return;
+            }
             c->p->inflight_metal.fetch_add(1, std::memory_order_relaxed);
-            c->p->metal.scale_nv12_gop_async(gi, foff, std::move(completed), to_vt, [c, to_vt](ScaledGop&& sg) {
+            auto fkPtr = std::make_shared<std::vector<bool>>(std::move(fkeys));
+            c->p->metal.scale_nv12_gop_async(gi, foff, std::move(completed), to_vt, [c, to_vt, fkPtr](ScaledGop&& sg) {
+                for (size_t k = 0; k < sg.frames.size() && k < fkPtr->size(); k++) sg.frames[k].force_key = (*fkPtr)[k];
                 {
                     std::lock_guard<std::mutex> lk(c->p->q_mtx);
                     if (to_vt) c->p->vt_eq.push_back(std::move(sg));
@@ -178,7 +212,7 @@ void run_hw_decoder(Pipeline& p) {
 
     int32_t tb_den = p.media.vinfo.time_base.den;
     bool vt_only = (p.cfg.enc_workers == 0);
-    size_t n_gops = p.media.gops.size(), max_q = p.max_queue_gops();
+    size_t n_work = p.tl.decode_gops.size(), max_q = p.max_queue_gops();
 
     while (true) {
         {
@@ -188,8 +222,9 @@ void run_hw_decoder(Pipeline& p) {
                 return inf < 4 && (vt_only ? (p.vt_eq.size() + inf) < max_q : (p.cpu_eq.size() + p.vt_eq.size() + inf) < max_q);
             });
         }
-        size_t gi = p.decode_next.fetch_add(1);
-        if (gi >= n_gops) break;
+        size_t wi = p.decode_next.fetch_add(1);
+        if (wi >= n_work) break;
+        size_t gi = p.tl.decode_gops[wi];
         inflight_hw.fetch_add(1, std::memory_order_relaxed);
         const auto& g = p.media.gops[gi];
         auto& b = buckets[gi];
@@ -198,7 +233,7 @@ void run_hw_decoder(Pipeline& p) {
         b.frame_offset = g.frame_offset;
         {
             std::lock_guard<std::mutex> lk(p.q_mtx);
-            bool before_tail = (gi + 8 < n_gops);
+            bool before_tail = (wi + 8 < n_work);
             b.route_to_vt = vt_only || (p.cfg.vt_encoders > 0 && before_tail &&
                                         (p.vt_eq.size() < 4 || p.vt_eq.size() * 2 < p.cpu_eq.size()));
         }
@@ -264,8 +299,9 @@ void run_cpu_decoder(Pipeline& p) {
             std::unique_lock<std::mutex> lk(p.q_mtx);
             p.q_cv.wait(lk, [&]() { return (vt_only ? p.vt_eq.size() < max_q : p.cpu_eq.size() < max_q); });
         }
-        size_t gi = p.decode_next.fetch_add(1);
-        if (gi >= p.media.gops.size()) break;
+        size_t wi = p.decode_next.fetch_add(1);
+        if (wi >= p.tl.decode_gops.size()) break;
+        size_t gi = p.tl.decode_gops[wi];
 
         const auto& g = p.media.gops[gi];
         avcodec_flush_buffers(dctx);
@@ -293,6 +329,9 @@ void run_cpu_decoder(Pipeline& p) {
         if (p.cfg.target_fps > 0.0) {
             resample_gop_fps(order, g, p.media.vinfo, p.cfg.target_fps, [](size_t) {}, [](size_t) {});
         }
+        std::vector<bool> fkeys;
+        filter_remap_gop(order, fkeys, p.tl, p.media.vinfo, [](size_t) {});
+        if (order.empty()) { p.release_arena(std::move(arena)); continue; }
 
         ScaledGop sg;
         sg.gop_index = gi;
@@ -305,6 +344,7 @@ void run_cpu_decoder(Pipeline& p) {
             for (size_t i = 0; i < order.size(); i++) {
                 const uint8_t* src_i420 = arena->data() + order[i].second * frame_bytes;
                 sg.frames[i].pts = order[i].first;
+                sg.frames[i].force_key = fkeys[i];
                 sg.frames[i].nv12_pb = p.metal.pack_i420_to_nv12(src_i420);
             }
             p.release_arena(std::move(arena));
@@ -316,6 +356,7 @@ void run_cpu_decoder(Pipeline& p) {
             sg.heap_arena = std::move(arena);
             for (size_t i = 0; i < order.size(); i++) {
                 sg.frames[i].pts = order[i].first;
+                sg.frames[i].force_key = fkeys[i];
                 sg.frames[i].base = sg.heap_arena->data() + order[i].second * frame_bytes;
             }
             {
