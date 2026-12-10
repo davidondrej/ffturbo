@@ -1,0 +1,55 @@
+# Build artifacts
+ffturbo
+build/
+bin/
+*.o
+*.d
+*.a
+*.dylib
+*.so
+*.out
+*.dSYM/
+
+# Metal shader caches
+*.metallib
+*.air
+
+# Media and test renders
+*.mp4
+*.mov
+*.mkv
+*.m4v
+*.webm
+*.ts
+*.h264
+*.h265
+*.hevc
+*.yuv
+*.y4m
+*.wav
+*.aac
+*.png
+*.jpg
+*.jpeg
+
+# Secrets and local config
+.env
+.env.*
+*.pem
+*.key
+
+# macOS and editors
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+*.swp
+*~
+
+# Scratch and local benchmarks
+tmp/
+scratch/
