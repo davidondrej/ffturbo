@@ -2,23 +2,28 @@
 
 The goal of `ffturbo` is to be the fastest possible video re-encoding and re-rendering tool optimized for Apple Silicon hardware.
 
-## Why
+## Philosophy: from scratch for Apple Silicon
 
-Existing media tools leave most of an Apple Silicon chip idle during a transcode. FFmpeg picks either CPU or VideoToolbox, ignores the GPU for scaling, and bottlenecks hardware HEVC decoding through a synchronous wrapper.
+Apple Silicon hardware is the only real limit. Existing media tools and wrappers leave most of the chip idle. FFmpeg picks either CPU or VideoToolbox, ignores the GPU for scaling, and bottlenecks hardware HEVC decoding through a synchronous wrapper.
 
-`ffturbo` splits a video across keyframes and drives every engine on the chip at the same time: Media Engine hardware decoders, CPU decode threads, Metal GPU compute shaders, ARM64 NEON SIMD cores, hardware VideoToolbox encoders, and direct `libx264` workers.
+`ffturbo` is built around a simple rule documented in [ADR 0001](docs/adr/0001-build-from-scratch-for-apple-silicon.md): assume every existing library can be beaten, write low-level native code from scratch, and keep third-party dependencies as small as possible. Today `ffturbo` combines custom Metal compute shaders, hand-written ARM64 NEON intrinsics, direct VideoToolbox sessions, and parallel GOP work-stealing, with the goal of replacing remaining third-party library dependencies (`libavformat`, `libswscale`, `libswresample`, `x264`) with faster native Apple Silicon code over time.
+
+## Bundled agent skills
+
+`ffturbo` ships focused, specialized project-level agent skills directly in this repository (see [ADR 0002](docs/adr/0002-ship-project-level-agent-skills.md)). When people install or clone `ffturbo`, their AI agents get targeted skills that explain how to run the CLI, how the engine works, and how to pick the fastest flags for re-encoding, scaling, and cutting.
 
 ## How it works
 
 - Input videos (MP4, MOV, MKV) are demuxed into independent GOPs on an atomic work-stealing queue so hardware and CPU workers stay balanced.
 - Same-resolution encodes pass hardware-decoded `IOSurface` frames straight to VideoToolbox with zero GPU dispatch and zero copy.
 - Exact 2x downscales (such as 4K to 1080p) run specialized Metal 9-tap Lanczos2 and L2-hot ARM64 NEON Lanczos2 kernels.
-- Arbitrary resolutions, crop/pad aspect changes, and 10-bit inputs run on parameterized Metal shaders and per-thread `libswscale`.
+- Arbitrary resolutions, crop/pad aspect changes, and 10-bit inputs run on parameterized Metal shaders and per-thread CPU scalers.
 - Dual Media Engine VideoToolbox encoders and persistent zero-flush `libx264` workers encode GOPs in parallel, merged into one QuickTime-compatible `avc1` MP4 via Dual-SPS `avcC` (or `hvc1` for HEVC).
+- Cutting and trimming skip dropped GOPs before decode, stream-copy interior H.264 GOPs untouched via Dual-SPS smart passthrough, and sample-trim audio tracks in parallel with 3ms seam fades.
 
 ## Benchmarks (Apple M3 Max)
 
-Measured end-to-end on a 5m 30s 4K HEVC MP4 (803 MB, 9,890 frames, 3 AAC audio tracks copied, faststart MP4):
+Measured end-to-end on a 5m 30s 4K HEVC MP4 (803 MB, 9,890 frames, 3 AAC audio tracks, faststart MP4):
 
 - `ffmpeg` (`libx264 -preset slow -crf 20`, 4K to 1080p): 39.4s (251 fps, 97 MB, 97.86 VMAF)
 - `ffturbo --scale 1080p` (4-pool H.264): 8.64s (1,145 fps, 123 MB, 97.86 VMAF)
@@ -71,10 +76,18 @@ make
 make test
 ```
 
+## Architecture docs
+
+- [AGENTS.md](AGENTS.md) covers contributor and AI agent guidelines.
+- [docs/adr/](docs/adr/) holds Architecture Decision Records ([0001](docs/adr/0001-build-from-scratch-for-apple-silicon.md), [0002](docs/adr/0002-ship-project-level-agent-skills.md)).
+
 ## Planned next
 
-- Streaming MP4 muxing while final GOPs finish encoding
-- Reproducible cross-chip benchmark suite (M1, M2, M3, M4)
+- Project-level agent skills bundled in `skills/`
+- Locked autoresearch benchmark harness for autonomous low-level hill climbing
+- Native zero-copy `mmap` MP4 demuxer and streaming muxer (replacing `libavformat`)
+- Native Metal/NEON 10-bit and arbitrary scalers (replacing `libswscale`)
+- Full auto-tuning across M1, M2, M3, M4, and Ultra Media Engine counts
 
 ## License
 
