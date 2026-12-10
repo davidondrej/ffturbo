@@ -1,4 +1,5 @@
 CXX := clang++
+PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /usr/local)
 FFMPEG_PREFIX := $(shell brew --prefix ffmpeg)
 X264_PREFIX := $(shell brew --prefix x264)
 
@@ -30,7 +31,15 @@ build:
 test: ffturbo
 	./tests/verify.sh ./ffturbo
 
+install: ffturbo
+	install -d $(PREFIX)/bin
+	install -m 755 ffturbo $(PREFIX)/bin/ffturbo
+
+install-skills:
+	mkdir -p $(HOME)/.agents/skills
+	for d in $(CURDIR)/.agents/skills/*; do ln -sfn "$$d" "$(HOME)/.agents/skills/$$(basename "$$d")"; done
+
 clean:
 	rm -rf build ffturbo
 
-.PHONY: all test clean
+.PHONY: all test install install-skills clean

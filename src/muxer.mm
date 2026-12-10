@@ -3,8 +3,10 @@
 extern "C" {
 #include <libavutil/audio_fifo.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 }
 
@@ -20,54 +22,76 @@ DemuxedMedia::~DemuxedMedia() {
     if (in_fmt) avformat_close_input(&in_fmt);
 }
 
-bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err) {
+bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool metadata_only) {
     if (avformat_open_input(&m.in_fmt, cfg.in_path.c_str(), nullptr, nullptr) < 0) { err = "Failed to open input: " + cfg.in_path; return false; }
     if (avformat_find_stream_info(m.in_fmt, nullptr) < 0) { err = "Failed to probe stream info"; return false; }
 
     for (unsigned i = 0; i < m.in_fmt->nb_streams; i++) {
         auto* par = m.in_fmt->streams[i]->codecpar;
         if (par->codec_type == AVMEDIA_TYPE_VIDEO && m.vidx < 0 && !(m.in_fmt->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC)) m.vidx = (int)i;
-        else if (par->codec_type == AVMEDIA_TYPE_AUDIO && cfg.audio != AudioMode::None) m.aidxs.push_back((int)i);
+        else if (par->codec_type == AVMEDIA_TYPE_AUDIO && (cfg.probe || cfg.audio != AudioMode::None)) m.aidxs.push_back((int)i);
     }
     if (m.vidx < 0) { err = "No video stream found"; return false; }
 
     AVStream* vs = m.in_fmt->streams[m.vidx];
     AVCodecParameters* vpar = vs->codecpar;
     m.vinfo.width = vpar->width; m.vinfo.height = vpar->height; m.vinfo.codec_id = vpar->codec_id;
-    m.vinfo.time_base = vs->time_base;
+    AVRational orig_tb = vs->time_base;
+    bool rescale_tb = (orig_tb.num > 1);
+    m.vinfo.time_base = rescale_tb ? AVRational{1, orig_tb.den} : orig_tb;
     m.vinfo.fps = (vs->avg_frame_rate.num > 0 && vs->avg_frame_rate.den > 0) ? vs->avg_frame_rate
                   : ((vs->r_frame_rate.num > 0 && vs->r_frame_rate.den > 0) ? vs->r_frame_rate : AVRational{30, 1});
     m.vinfo.color_primaries = vpar->color_primaries; m.vinfo.color_trc = vpar->color_trc;
     m.vinfo.color_space = vpar->color_space; m.vinfo.color_range = vpar->color_range;
+    const AVPixFmtDescriptor* pdesc = av_pix_fmt_desc_get((AVPixelFormat)vpar->format);
+    m.vinfo.bit_depth = (pdesc && pdesc->nb_components > 0) ? pdesc->comp[0].depth : 8;
+    m.vinfo.bitrate_bps = (vpar->bit_rate > 0) ? vpar->bit_rate : std::max<int64_t>(0, m.in_fmt->bit_rate);
+    m.vinfo.smart_cut_ready = (vpar->codec_id == AV_CODEC_ID_H264 && vpar->extradata_size >= 7 && vpar->extradata[0] == 1);
 
     if (const AVPacketSideData* sd = av_packet_side_data_get(vpar->coded_side_data, vpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
-        if (sd->size >= 36) { memcpy(m.vinfo.display_matrix, sd->data, 36); m.vinfo.has_display_matrix = true; }
+        if (sd->size >= 36) {
+            memcpy(m.vinfo.display_matrix, sd->data, 36);
+            m.vinfo.has_display_matrix = true;
+            double rot = av_display_rotation_get((const int32_t*)m.vinfo.display_matrix);
+            if (std::isfinite(rot)) { int r = (int)std::llround(rot); m.vinfo.rotation_deg = (r == 0) ? 0 : r; }
+        }
     }
 
+    size_t vcount = 0;
+    int64_t first_dur = 0, key_pts = AV_NOPTS_VALUE;
     AVPacket* pkt = av_packet_alloc();
     while (av_read_frame(m.in_fmt, pkt) >= 0) {
         if (pkt->stream_index == m.vidx) {
-            if ((pkt->flags & AV_PKT_FLAG_KEY) && !m.vpkts.empty()) {
-                m.gops.back().end_idx = m.vpkts.size();
-                m.gops.push_back({m.gops.size(), m.vpkts.size(), 0, m.vpkts.size(), 0, 0, 0, 0, GopAction::Reencode, -1});
-            } else if (m.vpkts.empty()) m.gops.push_back({0, 0, 0, 0, 0, 0, 0, 0, GopAction::Reencode, -1});
-            m.vpkts.push_back(av_packet_clone(pkt));
-        } else {
+            if (rescale_tb) av_packet_rescale_ts(pkt, orig_tb, m.vinfo.time_base);
+            if (vcount == 0 && pkt->duration > 0) first_dur = pkt->duration;
+            if ((pkt->flags & AV_PKT_FLAG_KEY) && vcount > 0) {
+                m.gops.back().end_idx = vcount;
+                m.gops.push_back({m.gops.size(), vcount, 0, vcount, INT64_MAX, INT64_MIN, 0, 0, GopAction::Reencode, -1, true});
+                key_pts = AV_NOPTS_VALUE;
+            } else if (vcount == 0) {
+                m.gops.push_back({0, 0, 0, 0, INT64_MAX, INT64_MIN, 0, 0, GopAction::Reencode, -1, true});
+            }
+            auto& g = m.gops.back();
+            int64_t pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+            if (g.start_idx == vcount) key_pts = pts;
+            if (pts != AV_NOPTS_VALUE) {
+                g.start_pts = std::min(g.start_pts, pts);
+                g.end_pts   = std::max(g.end_pts, pts);
+                if (key_pts != AV_NOPTS_VALUE && pts < key_pts) g.closed_gop = false;
+            }
+            if (!metadata_only) m.vpkts.push_back(av_packet_clone(pkt));
+            vcount++;
+        } else if (!metadata_only) {
             for (int ai : m.aidxs) if (pkt->stream_index == ai) { m.apkts.push_back(av_packet_clone(pkt)); break; }
         }
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
-    if (m.vpkts.empty()) { err = "No video frames found"; return false; }
-    m.gops.back().end_idx = m.vpkts.size();
+    if (vcount == 0) { err = "No video frames found"; return false; }
+    m.gops.back().end_idx = vcount;
+    m.vinfo.total_frames = (int64_t)vcount;
 
-    if (m.vinfo.time_base.num > 1) {
-        AVRational norm{1, m.vinfo.time_base.den};
-        for (AVPacket* vp : m.vpkts) av_packet_rescale_ts(vp, m.vinfo.time_base, norm);
-        m.vinfo.time_base = norm;
-    }
-
-    int64_t est = (m.vpkts[0]->duration > 0) ? m.vpkts[0]->duration : av_rescale_q(1, av_inv_q(m.vinfo.fps), m.vinfo.time_base);
+    int64_t est = (first_dur > 0) ? first_dur : av_rescale_q(1, av_inv_q(m.vinfo.fps), m.vinfo.time_base);
     m.vinfo.frame_dur_ticks = std::max<int64_t>(1, est);
     m.vinfo.max_gop_frames = 0;
 
@@ -75,13 +99,8 @@ bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err) {
     for (auto& g : m.gops) {
         size_t len = g.end_idx - g.start_idx;
         m.vinfo.max_gop_frames = std::max(m.vinfo.max_gop_frames, len);
-        int64_t lo = INT64_MAX, hi = INT64_MIN;
-        for (size_t i = g.start_idx; i < g.end_idx; i++) {
-            int64_t pts = (m.vpkts[i]->pts != AV_NOPTS_VALUE) ? m.vpkts[i]->pts : m.vpkts[i]->dts;
-            if (pts != AV_NOPTS_VALUE) { lo = std::min(lo, pts); hi = std::max(hi, pts); }
-        }
-        g.start_pts = (lo == INT64_MAX) ? (int64_t)g.frame_offset * m.vinfo.frame_dur_ticks : lo;
-        g.end_pts   = (hi == INT64_MIN) ? g.start_pts + (int64_t)len * m.vinfo.frame_dur_ticks : hi + m.vinfo.frame_dur_ticks;
+        g.start_pts = (g.start_pts == INT64_MAX) ? (int64_t)g.frame_offset * m.vinfo.frame_dur_ticks : g.start_pts;
+        g.end_pts   = (g.end_pts == INT64_MIN)   ? g.start_pts + (int64_t)len * m.vinfo.frame_dur_ticks : g.end_pts + m.vinfo.frame_dur_ticks;
         min_first = std::min(min_first, g.start_pts);
     }
     m.vinfo.first_pts = (min_first == INT64_MAX) ? 0 : min_first;

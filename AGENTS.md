@@ -12,9 +12,9 @@ Instructions for AI coding agents working in `ffturbo`.
 
 ## Project-level agent skills (ADR 0002)
 
-- This public repository ships **multiple focused, specialized project-level agent skills** (under `skills/`) so users' AI agents know how to run `ffturbo`, understand how the engine works, and get maximum speed out of it.
-- Keep project-level skills modular and targeted (one clear job per skill, not one giant mega-skill).
-- Whenever CLI flags, cutting/encoding behavior, or optimization workflows change, update the matching project-level skills in the same change.
+- This public repository ships **focused, verb-named project-level agent skills** under `.agents/skills/` (`encode`, `cut`, `probe`, `benchmark`, plus a `.claude/skills` symlink) so users' AI agents auto-discover them with zero install step.
+- Keep project-level skills modular and targeted (one clear verb per skill, not one giant mega-skill).
+- Whenever CLI flags, cutting/encoding behavior, JSON schemas, or optimization workflows change, update the matching skills in the same change.
 
 ## Architecture Decision Records
 
@@ -24,7 +24,7 @@ Instructions for AI coding agents working in `ffturbo`.
 ## Codebase layout
 
 - `src/types.hpp` — shared structs, timeline model, work-stealing `Pipeline`
-- `src/cli.cpp` — CLI parsing, geometry resolution, timeline builder, Apple Silicon `sysctl` auto-tuning
+- `src/cli.cpp` — CLI parsing (`probe`, `--dry-run`, `--json`, `--version`), JSON/text output, geometry, timeline, Apple Silicon `sysctl` auto-tuning
 - `src/decoder.mm` — VideoToolbox HW decode + multi-worker CPU decode + cut/FPS remapping
 - `src/scaler.hpp`, `src/scaler.mm` — zero-copy passthrough, Metal GPU shaders, ARM64 NEON 2x Lanczos2, general fallback
 - `src/encoder.mm` — zero-flush VideoToolbox H.264/HEVC pool, Dual-SPS `avcC` merger, direct `<x264.h>` pool

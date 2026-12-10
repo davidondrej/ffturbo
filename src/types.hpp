@@ -20,6 +20,8 @@ extern "C" {
 
 namespace ffturbo {
 
+inline constexpr const char* FFTURBO_VERSION = "0.2.0";
+
 inline double now_sec() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
@@ -53,6 +55,7 @@ struct Config {
     bool fast_cut = false;
     int dec_workers = 0, dec_threads = 0, enc_workers = 0, vt_encoders = -1;
     bool overwrite = false, quiet = false, stats = false, show_help = false;
+    bool probe = false, dry_run = false, json = false, show_version = false;
 
     bool has_edits() const { return trim_start_s > 0.0 || trim_end_s >= 0.0 || !cuts.empty(); }
     bool wants_reencode() const {
@@ -67,6 +70,9 @@ struct VideoInfo {
     int64_t frame_dur_ticks = 1000, first_pts = 0, duration_us = 0;
     int color_primaries = AVCOL_PRI_UNSPECIFIED, color_trc = AVCOL_TRC_UNSPECIFIED;
     int color_space = AVCOL_SPC_UNSPECIFIED, color_range = AVCOL_RANGE_MPEG;
+    int bit_depth = 8, rotation_deg = 0;
+    int64_t bitrate_bps = 0, total_frames = 0;
+    bool smart_cut_ready = false;
     size_t max_gop_frames = 60;
     bool has_display_matrix = false;
     uint8_t display_matrix[36]{};
@@ -89,6 +95,7 @@ struct Gop {
     int64_t start_us = 0, end_us = 0;
     GopAction action = GopAction::Reencode;
     int copy_seg = -1;
+    bool closed_gop = true;
 };
 
 struct Timeline {
@@ -194,11 +201,17 @@ struct Pipeline {
 
 bool parse_cli(int argc, char** argv, Config& cfg, std::string& err);
 void print_usage(FILE* out);
+std::string json_escape(const std::string& s);
+void print_probe(const Config& cfg, const DemuxedMedia& m, int64_t file_bytes);
+void print_dry_run(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl, bool dual_sps, bool out_exists);
+void print_result(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl,
+                  const Pipeline& p, bool dual_sps, int64_t in_bytes, int64_t out_bytes,
+                  int64_t total_vframes, double t_startup, double t_proc, double t_vt_end, double t_mux, double t_total);
 bool resolve_geometry(const Config& cfg, const VideoInfo& vi, Geometry& g, std::string& err);
 bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err);
 void auto_tune(Config& cfg, const VideoInfo& vi, const Geometry& g, const Timeline& tl);
 
-bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err);
+bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool metadata_only = false);
 void populate_copied_gops(const DemuxedMedia& m, const Timeline& tl, std::vector<EncodedGop>& encoded_gops);
 std::vector<std::unique_ptr<EncodedAudio>> transcode_audio_tracks(const Config& cfg, const DemuxedMedia& m, const Timeline& tl);
 bool mux_output(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl,

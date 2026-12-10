@@ -244,5 +244,85 @@ check_duration "$TMP/t15_cut_scale.mp4" 2.50 0.12
 check_decode "$TMP/t16_acopy.mp4" 1280 720 h264 1
 check_duration "$TMP/t16_acopy.mp4" 5.00 0.15
 
+# T17: --version (text + --json)
+ver_txt="$("$BIN" --version)"
+ver_json="$("$BIN" --version --json)"
+python3 - "$ver_txt" "$ver_json" << 'PY'
+import json, sys
+assert "ffturbo" in sys.argv[1]
+d = json.loads(sys.argv[2])
+assert d["ok"] is True and d["version"] and d["arch"] == "arm64"
+PY
+PASS=$((PASS + 1))
+
+# T18: probe (H.264 smart-cut, 10-bit HEVC, rotated, MKV/Opus)
+probe_h264="$("$BIN" probe "$TMP/in_10s_h264.mp4" --json)"
+probe_10b="$("$BIN" probe "$TMP/in_10bit_hevc.mp4" --json)"
+probe_rot="$("$BIN" probe "$TMP/in_rotated.mp4" --json)"
+probe_mkv="$("$BIN" probe "$TMP/in_opus.mkv" --json)"
+"$BIN" probe "$TMP/in_4k_hevc.mp4" >/dev/null
+python3 - "$probe_h264" "$probe_10b" "$probe_rot" "$probe_mkv" << 'PY'
+import json, sys
+h, b10, rot, mkv = [json.loads(x) for x in sys.argv[1:]]
+assert h["ok"] and h["video"]["codec"] == "h264" and h["video"]["gops"] == 5 and h["video"]["smart_cut_ready"] is True
+assert h["video"]["frames"] == 300 and len(h["audio"]) == 1 and h["audio"][0]["codec"] == "aac"
+assert b10["ok"] and b10["video"]["bit_depth"] == 10 and b10["video"]["smart_cut_ready"] is False
+assert rot["ok"] and abs(rot["video"]["rotation"]) == 90
+assert mkv["ok"] and mkv["audio"][0]["codec"] == "opus"
+PY
+PASS=$((PASS + 1))
+
+# T19: --dry-run (text + --json, never creates output file, accurate smart-cut plan)
+dry_out="$TMP/t19_never_written.mp4"
+dry_json="$("$BIN" "$TMP/in_10s_h264.mp4" -o "$dry_out" --trim 0:00.5-0:09.5 --cut 0:03.2-0:05.7 --dry-run --json)"
+"$BIN" "$TMP/in_4k_hevc.mp4" -o "$dry_out" --scale 1080p --dry-run >/dev/null
+if [[ -e "$dry_out" ]]; then
+  echo "FAIL [dry-run] created output file $dry_out"; FAIL=$((FAIL + 1))
+else
+  PASS=$((PASS + 1))
+fi
+python3 - "$dry_json" << 'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] and d["dry_run"] and d["output_exists"] is False
+assert d["engine"]["mode"] == "smart-cut" and d["gops"]["copy"] == 1 and d["gops"]["total"] == 5
+assert len(d["keep_ranges"]) == 2
+PY
+PASS=$((PASS + 1))
+
+# T20: --json on encode success and on error
+enc_json="$("$BIN" "$TMP/in_4k_hevc.mp4" -o "$TMP/t20_json.mp4" --scale 1080p --json -y)"
+check_decode "$TMP/t20_json.mp4" 1920 1080 h264 1
+set +e
+err_json="$("$BIN" "$TMP/in_4k_hevc.mp4" -o "$TMP/t20_json.mp4" --json 2>/dev/null)"
+err_rc=$?
+set -e
+python3 - "$enc_json" "$err_json" "$err_rc" << 'PY'
+import json, sys
+ok, err, rc = json.loads(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3])
+assert ok["ok"] is True and ok["frames"] == 120 and ok["out_bytes"] > 0
+assert ok["dst"]["width"] == 1920 and ok["dst"]["height"] == 1080 and ok["scale_path"] == "2x-fast"
+assert ok["timings_sec"]["total"] > 0 and ok["fps"] > 0
+assert rc != 0 and err["ok"] is False and "exists" in err["error"]
+PY
+PASS=$((PASS + 1))
+
+# T21: Bundled project-level agent skills structure & YAML frontmatter
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 - "$REPO_DIR" << 'PY'
+import os, re, sys
+root = sys.argv[1]
+assert os.path.islink(os.path.join(root, ".claude", "skills"))
+for verb in ("encode", "cut", "probe", "benchmark"):
+    p = os.path.join(root, ".agents", "skills", verb, "SKILL.md")
+    text = open(p).read()
+    m = re.match(r"^---\n(.*?)\n---\n", text, re.S)
+    assert m, f"Missing frontmatter in {p}"
+    fm = m.group(1)
+    assert f"name: {verb}\n" in fm, f"name mismatch in {p}"
+    assert "description:" in fm, f"Missing description in {p}"
+PY
+PASS=$((PASS + 1))
+
 echo "=== verify.sh: $PASS passed, $FAIL failed ==="
 (( FAIL == 0 ))

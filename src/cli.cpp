@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 namespace ffturbo {
 
@@ -56,7 +57,8 @@ static bool parse_range(const std::string& s, TimeRange& r, bool allow_end = tru
 
 void print_usage(FILE* out) {
     fprintf(out,
-        "Usage: ffturbo <input> [options]\n\n"
+        "Usage: ffturbo <input> [options]\n"
+        "       ffturbo probe <input> [--json]\n\n"
         "Options:\n"
         "  -o, --output <path>        Output MP4 path (default: <input>.ffturbo.mp4)\n"
         "  --scale <spec>             4k, 1440p, 1080p, 720p, 480p, WxH, W:-2, -2:H\n"
@@ -72,13 +74,16 @@ void print_usage(FILE* out) {
         "  --preset <name>            x264 preset: ultrafast, superfast, veryfast, fast, medium\n"
         "  --fps <rate>               Target frame rate (e.g. 30, 60, 23.976)\n"
         "  --audio <copy|aac|none>    Audio handling (default: copy, or aac when cutting)\n"
+        "  --dry-run                  Print resolved execution plan without encoding\n"
+        "  --json                     Emit machine-readable JSON output\n"
         "  -y, --overwrite            Overwrite existing output file\n"
-        "  --stats | -q | -h          Pool timing | quiet | help\n"
+        "  --stats | -q | -V | -h     Pool timing | quiet | version | help\n"
         "  --dec-workers/--dec-threads/--enc-workers/--vt-encoders <n>\n");
 }
 
 bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
     if (argc < 2) { cfg.show_help = true; return true; }
+    for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "--json") cfg.json = true;
     auto get_val = [&](int& i, const std::string& a, std::string& v) {
         auto eq = a.find('=');
         if (eq != std::string::npos) { v = a.substr(eq + 1); return true; }
@@ -89,11 +94,15 @@ bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i], k = a.substr(0, a.find('=')), v;
-        if (a == "-h" || a == "--help") { cfg.show_help = true; return true; }
+        if (a == "-h" || a == "--help") { cfg.show_help = true; continue; }
+        if (a == "-V" || a == "--version") { cfg.show_version = true; continue; }
         if (a == "-y" || a == "--overwrite") { cfg.overwrite = true; continue; }
         if (a == "-q" || a == "--quiet") { cfg.quiet = true; continue; }
         if (a == "--stats") { cfg.stats = true; continue; }
         if (a == "--fast-cut") { cfg.fast_cut = true; continue; }
+        if (a == "--dry-run") { cfg.dry_run = true; continue; }
+        if (a == "--json") { cfg.json = true; continue; }
+        if (!cfg.probe && cfg.in_path.empty() && a == "probe" && access(a.c_str(), F_OK) != 0) { cfg.probe = true; continue; }
 
         if (k == "-o" || k == "--output") { if (!get_val(i, a, cfg.out_path)) return false; }
         else if (k == "--scale" || k == "-s") { if (!get_val(i, a, cfg.scale_spec)) return false; }
@@ -167,7 +176,9 @@ bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
         else { err = "Unexpected argument: " + a; return false; }
     }
 
+    if (cfg.show_help || cfg.show_version) return true;
     if (cfg.in_path.empty()) { err = "Missing input file"; return false; }
+    if (cfg.probe) return true;
     if (cfg.fast_cut && cfg.wants_reencode()) { err = "--fast-cut cannot be combined with re-encoding options (--scale, --crf, --bitrate, --fps, --codec)"; return false; }
     if (cfg.codec == OutCodec::HEVC) {
         if (cfg.mode == EngineMode::X264) { err = "--codec hevc requires VideoToolbox (incompatible with --mode x264)"; return false; }
@@ -314,15 +325,7 @@ bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err
         }
         if (!overlaps) { g.action = GopAction::Drop; continue; }
 
-        // Ensure closed-GOP safety before stream-copying (no packet PTS earlier than GOP keyframe)
-        bool closed_gop = true;
-        if (tl.smart_passthrough && full_seg >= 0) {
-            for (size_t i = g.start_idx; i < g.end_idx; i++) {
-                int64_t pts = (m.vpkts[i]->pts != AV_NOPTS_VALUE) ? m.vpkts[i]->pts : m.vpkts[i]->dts;
-                if (pts < g.start_pts) { closed_gop = false; break; }
-            }
-        }
-        if (tl.smart_passthrough && full_seg >= 0 && (cfg.fast_cut || closed_gop)) {
+        if (tl.smart_passthrough && full_seg >= 0 && (cfg.fast_cut || g.closed_gop)) {
             g.action = GopAction::Copy;
             g.copy_seg = full_seg;
             n_copy++;
@@ -368,6 +371,167 @@ void auto_tune(Config& cfg, const VideoInfo& vi, const Geometry& g, const Timeli
     } else {
         if (cfg.vt_encoders < 0) cfg.vt_encoders = dual_media ? 2 : 1;
         if (cfg.enc_workers <= 0) cfg.enc_workers = std::clamp((p_cores * 2) / 3, 2, 12);
+    }
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) { char buf[8]; snprintf(buf, sizeof(buf), "\\u%04x", c); out += buf; }
+        else out.push_back((char)c);
+    }
+    return out;
+}
+
+static const char* fit_name(FitMode f) { return f == FitMode::Crop ? "crop" : (f == FitMode::Pad ? "pad" : "contain"); }
+static const char* audio_name(AudioMode a) { return a == AudioMode::AAC ? "aac" : (a == AudioMode::None ? "none" : "copy"); }
+static const char* mode_name(const Config& cfg, const Timeline& tl, bool dual_sps) {
+    if (tl.stream_copy_only) return "stream-copy";
+    if (tl.smart_passthrough) return "smart-cut";
+    return dual_sps ? "4-pool" : (cfg.vt_encoders > 0 ? "vt" : "x264");
+}
+static const char* scale_path_name(const Geometry& g) { return g.passthrough ? "passthrough" : (g.exact_2x ? "2x-fast" : "general"); }
+
+void print_probe(const Config& cfg, const DemuxedMedia& m, int64_t file_bytes) {
+    const auto& vi = m.vinfo;
+    const char* vcodec = avcodec_get_name(vi.codec_id);
+    const char* fmt = (m.in_fmt && m.in_fmt->iformat && m.in_fmt->iformat->name) ? m.in_fmt->iformat->name : "unknown";
+    double fps = av_q2d(vi.fps), dur = vi.duration_us / 1e6;
+
+    if (cfg.json) {
+        printf("{\"ok\":true,\"file\":\"%s\",\"size_bytes\":%lld,\"format\":\"%s\",\"duration_sec\":%.3f,"
+               "\"video\":{\"codec\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%.3f,\"frames\":%lld,"
+               "\"gops\":%zu,\"max_gop_frames\":%zu,\"bit_depth\":%d,\"rotation\":%d,"
+               "\"bitrate_bps\":%lld,\"smart_cut_ready\":%s},\"audio\":[",
+               json_escape(cfg.in_path).c_str(), (long long)file_bytes, json_escape(fmt).c_str(), dur,
+               json_escape(vcodec).c_str(), vi.width, vi.height, fps, (long long)vi.total_frames,
+               m.gops.size(), vi.max_gop_frames, vi.bit_depth, vi.rotation_deg,
+               (long long)vi.bitrate_bps, vi.smart_cut_ready ? "true" : "false");
+        for (size_t i = 0; i < m.aidxs.size(); i++) {
+            auto* par = m.in_fmt->streams[m.aidxs[i]]->codecpar;
+            printf("%s{\"index\":%d,\"codec\":\"%s\",\"sample_rate\":%d,\"channels\":%d,\"bitrate_bps\":%lld}",
+                   i ? "," : "", m.aidxs[i], json_escape(avcodec_get_name(par->codec_id)).c_str(),
+                   par->sample_rate, par->ch_layout.nb_channels, (long long)par->bit_rate);
+        }
+        printf("]}\n");
+        return;
+    }
+
+    printf("ffturbo probe: %s (%.1f MB, %.2fs, %s)\n", cfg.in_path.c_str(), file_bytes / 1e6, dur, fmt);
+    printf("  Video: %s %dx%d @ %.3f fps | %d-bit | %lld frames | %zu GOPs (max %zu)%s%s\n",
+           vcodec, vi.width, vi.height, fps, vi.bit_depth, (long long)vi.total_frames, m.gops.size(), vi.max_gop_frames,
+           vi.rotation_deg ? (" | rot " + std::to_string(vi.rotation_deg) + "deg").c_str() : "",
+           vi.smart_cut_ready ? " | smart-cut ready" : "");
+    for (size_t i = 0; i < m.aidxs.size(); i++) {
+        auto* par = m.in_fmt->streams[m.aidxs[i]]->codecpar;
+        printf("  Audio #%zu (stream %d): %s %d Hz %dch (%.0f kbps)\n",
+               i, m.aidxs[i], avcodec_get_name(par->codec_id), par->sample_rate, par->ch_layout.nb_channels, par->bit_rate / 1e3);
+    }
+    if (m.aidxs.empty()) printf("  Audio: none\n");
+}
+
+void print_dry_run(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl, bool dual_sps, bool out_exists) {
+    size_t copied = 0, dropped = 0;
+    for (const auto& gp : m.gops) {
+        if (gp.action == GopAction::Copy) copied++;
+        else if (gp.action == GopAction::Drop) dropped++;
+    }
+    const char* src_codec = avcodec_get_name(m.vinfo.codec_id);
+    const char* dst_codec = tl.stream_copy_only ? "copy" : (cfg.codec == OutCodec::HEVC ? "hevc" : "h264");
+    const char* mode_s = mode_name(cfg, tl, dual_sps);
+    const char* path_s = scale_path_name(g);
+    double src_fps = av_q2d(m.vinfo.fps), dst_fps = (cfg.target_fps > 0.0) ? cfg.target_fps : src_fps;
+    double src_dur = m.vinfo.duration_us / 1e6;
+    int hw_dec = tl.stream_copy_only ? 0 : 1;
+
+    if (cfg.json) {
+        printf("{\"ok\":true,\"dry_run\":true,\"input\":\"%s\",\"output\":\"%s\",\"output_exists\":%s,"
+               "\"src\":{\"codec\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%.3f,\"duration_sec\":%.3f},"
+               "\"dst\":{\"codec\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":%.3f,\"fit\":\"%s\","
+               "\"crop\":[%d,%d,%d,%d],\"pad\":[%d,%d,%d,%d]},"
+               "\"engine\":{\"mode\":\"%s\",\"scale_path\":\"%s\",\"hw_dec\":%d,\"cpu_dec\":%d,\"vt_enc\":%d,\"x264_enc\":%d},"
+               "\"audio\":{\"mode\":\"%s\",\"tracks\":%zu},"
+               "\"gops\":{\"total\":%zu,\"copy\":%zu,\"reencode\":%zu,\"drop\":%zu},\"keep_ranges\":[",
+               json_escape(cfg.in_path).c_str(), json_escape(cfg.out_path).c_str(), out_exists ? "true" : "false",
+               json_escape(src_codec).c_str(), g.src_w, g.src_h, src_fps, src_dur,
+               dst_codec, g.dst_w, g.dst_h, dst_fps, fit_name(cfg.fit),
+               g.crop_x, g.crop_y, g.crop_w, g.crop_h, g.pad_x, g.pad_y, g.pad_w, g.pad_h,
+               mode_s, path_s, hw_dec, cfg.dec_workers, cfg.vt_encoders, cfg.enc_workers,
+               audio_name(cfg.audio), m.aidxs.size(), m.gops.size(), copied, tl.decode_gops.size(), dropped);
+        if (tl.active) {
+            for (size_t i = 0; i < tl.keep.size(); i++) {
+                printf("%s{\"start_sec\":%.3f,\"end_sec\":%.3f,\"out_offset_sec\":%.3f}",
+                       i ? "," : "", tl.keep[i].start_us / 1e6, tl.keep[i].end_us / 1e6, tl.keep[i].out_offset_us / 1e6);
+            }
+        } else {
+            printf("{\"start_sec\":0.000,\"end_sec\":%.3f,\"out_offset_sec\":0.000}", src_dur);
+        }
+        printf("]}\n");
+        return;
+    }
+
+    printf("ffturbo dry-run: %dx%d (%s) -> %dx%d (%s, %s, %s)\n",
+           g.src_w, g.src_h, src_codec, g.dst_w, g.dst_h, dst_codec, mode_s, path_s);
+    printf("  Output: %s%s | Audio: %s (%zu track%s)\n",
+           cfg.out_path.c_str(), out_exists ? " [exists; pass -y]" : "",
+           audio_name(cfg.audio), m.aidxs.size(), m.aidxs.size() == 1 ? "" : "s");
+    printf("  GOPs (%zu): Copy %zu | Reencode %zu | Drop %zu | Workers: HW %d + CPU %d -> VT %d + x264 %d\n",
+           m.gops.size(), copied, tl.decode_gops.size(), dropped, hw_dec, cfg.dec_workers, cfg.vt_encoders, cfg.enc_workers);
+}
+
+void print_result(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl,
+                  const Pipeline& p, bool dual_sps, int64_t in_bytes, int64_t out_bytes,
+                  int64_t total_vframes, double t_startup, double t_proc, double t_vt_end, double t_mux, double t_total) {
+    size_t copied = 0, dropped = 0;
+    for (const auto& gp : m.gops) {
+        if (gp.action == GopAction::Copy) copied++;
+        else if (gp.action == GopAction::Drop) dropped++;
+    }
+    const char* codec_s = tl.stream_copy_only ? "copy" : (cfg.codec == OutCodec::HEVC ? "hevc" : "h264");
+    const char* mode_s = mode_name(cfg, tl, dual_sps);
+    const char* path_s = scale_path_name(g);
+    double fps = total_vframes / std::max(0.001, t_total);
+    double out_dur = tl.active ? (tl.keep.back().out_offset_us + (tl.keep.back().end_us - tl.keep.back().start_us)) / 1e6
+                               : m.vinfo.duration_us / 1e6;
+    double speed_x = out_dur / std::max(0.001, t_total);
+    double ratio = (in_bytes > 0) ? (double)out_bytes / (double)in_bytes : 0.0;
+
+    if (cfg.json) {
+        printf("{\"ok\":true,\"input\":\"%s\",\"output\":\"%s\",\"in_bytes\":%lld,\"out_bytes\":%lld,"
+               "\"compression_ratio\":%.3f,\"frames\":%lld,\"duration_sec\":%.3f,\"elapsed_sec\":%.3f,"
+               "\"fps\":%.1f,\"speed_x\":%.2f,\"src\":{\"width\":%d,\"height\":%d},\"dst\":{\"width\":%d,\"height\":%d},"
+               "\"codec\":\"%s\",\"mode\":\"%s\",\"scale_path\":\"%s\",\"audio_mode\":\"%s\",\"audio_tracks\":%zu,"
+               "\"gops\":{\"total\":%zu,\"copy\":%zu,\"reencode\":%zu,\"drop\":%zu,"
+               "\"hw_dec\":%d,\"cpu_dec\":%d,\"vt_enc\":%d,\"x264_enc\":%d},"
+               "\"timings_sec\":{\"startup\":%.3f,\"engine\":%.3f,\"mux\":%.3f,\"total\":%.3f}}\n",
+               json_escape(cfg.in_path).c_str(), json_escape(cfg.out_path).c_str(),
+               (long long)in_bytes, (long long)out_bytes, ratio, (long long)total_vframes, out_dur, t_total,
+               fps, speed_x, g.src_w, g.src_h, g.dst_w, g.dst_h, codec_s, mode_s, path_s, audio_name(cfg.audio),
+               m.aidxs.size(), m.gops.size(), copied, tl.decode_gops.size(), dropped,
+               p.hw_gops_decoded.load(), p.cpu_gops_decoded.load(), p.vt_gops_encoded.load(), p.x264_gops_encoded.load(),
+               t_startup, t_proc, t_mux, t_total);
+        return;
+    }
+
+    if (cfg.quiet) return;
+    printf("ffturbo: %dx%d -> %dx%d (%s, %s, %s)\n", g.src_w, g.src_h, g.dst_w, g.dst_h, codec_s, mode_s, path_s);
+    printf("  Done in %.2fs (%.0f fps, %lld frames) | %.1f MB -> %.1f MB -> %s\n",
+           t_total, fps, (long long)total_vframes, in_bytes / 1e6, out_bytes / 1e6, cfg.out_path.c_str());
+    if (cfg.stats) {
+        printf("  Startup: %.3fs | Engine: %.3fs (hw=%.2fs, dec=%.2fs, vt=%.2fs) | Mux: %.3fs\n",
+               t_startup, t_proc, p.t_hw_end.load(), p.t_dec_end.load(), t_vt_end, t_mux);
+        printf("  GOPs (%zu): Copy %zu | Reencode %zu [HW %d + CPU %d -> VT %d + x264 %d] | Drop %zu\n",
+               m.gops.size(), copied, tl.decode_gops.size(),
+               p.hw_gops_decoded.load(), p.cpu_gops_decoded.load(),
+               p.vt_gops_encoded.load(), p.x264_gops_encoded.load(), dropped);
     }
 }
 

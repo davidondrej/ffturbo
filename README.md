@@ -10,7 +10,14 @@ Apple Silicon hardware is the only real limit. Existing media tools and wrappers
 
 ## Bundled agent skills
 
-`ffturbo` ships focused, specialized project-level agent skills directly in this repository (see [ADR 0002](docs/adr/0002-ship-project-level-agent-skills.md)). When people install or clone `ffturbo`, their AI agents get targeted skills that explain how to run the CLI, how the engine works, and how to pick the fastest flags for re-encoding, scaling, and cutting.
+`ffturbo` ships four focused, verb-named project-level agent skills directly in [.agents/skills/](.agents/skills/) (with a `.claude/skills` symlink for Claude Code — see [ADR 0002](docs/adr/0002-ship-project-level-agent-skills.md)). When people open this repo in Codex, Claude Code, Cursor, Cloudroom, or Antigravity, their AI agents discover these skills automatically with zero setup:
+
+- `encode` — re-encode, compress, scale, crop/pad aspect ratios, change FPS, or encode HEVC
+- `cut` — trim start/end, remove middle ranges, and choose between `--fast-cut` and smart H.264 GOP passthrough
+- `probe` — inspect video/audio streams, bit depth, rotation, and GOP layout via `ffturbo probe --json`
+- `benchmark` — profile worker pools (`--stats` / `--json`), compare against `ffmpeg`, and run `make test`
+
+To also link these skills globally into `~/.agents/skills/`, run `make install-skills`.
 
 ## How it works
 
@@ -58,15 +65,21 @@ ffturbo input.mp4 -o edited.mp4 --cut 0:12-0:45,2:10-2:30
 ffturbo input.mp4 -o fast.mp4 --trim 0:10-2:00 --fast-cut
 ffturbo input.mp4 -o cut1080.mp4 --trim 0:02-5:25 --cut 1:10-1:45 --scale 1080p
 
+# Inspect metadata and preview execution plans (agent-friendly JSON)
+ffturbo probe input.mp4 --json
+ffturbo input.mp4 -o out.mp4 --scale 1080p --dry-run --json
+ffturbo input.mp4 -o out.mp4 --scale 1080p --json
+ffturbo --version
+
 # Frame rate, audio, and engine controls
 ffturbo input.mp4 -o out.mp4 --fps 30 --audio aac
 ffturbo input.mp4 -o out.mp4 --mode vt
 ffturbo input.mp4 -o out.mp4 --mode x264 --preset medium
 ```
 
-Run `./ffturbo --help` for all options and worker tuning flags.
+Run `ffturbo --help` for all options and worker tuning flags.
 
-## Build and test
+## Build, install, and test
 
 Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools (`clang++`), and Homebrew `ffmpeg` and `x264`:
 
@@ -74,6 +87,8 @@ Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools (`clang++`),
 brew install ffmpeg x264
 make
 make test
+make install          # installs ffturbo into $(PREFIX)/bin (default: Homebrew prefix)
+make install-skills   # optional: symlink skills into ~/.agents/skills/
 ```
 
 ## Architecture docs
@@ -83,11 +98,11 @@ make test
 
 ## Planned next
 
-- Project-level agent skills bundled in `skills/`
 - Locked autoresearch benchmark harness for autonomous low-level hill climbing
+- Streaming GOP muxer to cut peak 4K RAM usage
 - Native zero-copy `mmap` MP4 demuxer and streaming muxer (replacing `libavformat`)
 - Native Metal/NEON 10-bit and arbitrary scalers (replacing `libswscale`)
-- Full auto-tuning across M1, M2, M3, M4, and Ultra Media Engine counts
+- Homebrew tap and prebuilt Apple Silicon release binaries
 
 ## License
 
