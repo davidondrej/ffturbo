@@ -79,9 +79,15 @@ ffturbo input.mp4 -o out.mp4 --mode x264 --preset medium
 
 Run `ffturbo --help` for all options and worker tuning flags.
 
-## Build, install, and test
+## Install
 
-Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools (`clang++`), and Homebrew `ffmpeg` and `x264`:
+Requires macOS on Apple Silicon (`arm64`):
+
+```sh
+brew install davidondrej/tap/ffturbo
+```
+
+Or build from source (requires Xcode Command Line Tools and Homebrew `ffmpeg` + `x264`):
 
 ```sh
 brew install ffmpeg x264
@@ -102,7 +108,7 @@ make install-skills   # optional: symlink skills into ~/.agents/skills/
 - Streaming GOP muxer to cut peak 4K RAM usage
 - Native zero-copy `mmap` MP4 demuxer and streaming muxer (replacing `libavformat`)
 - Native Metal/NEON 10-bit and arbitrary scalers (replacing `libswscale`)
-- Homebrew tap and prebuilt Apple Silicon release binaries
+- Prebuilt Apple Silicon release bottles once third-party deps are removed
 
 ## License
 

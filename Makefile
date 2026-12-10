@@ -1,7 +1,7 @@
-CXX := clang++
+CXX ?= clang++
 PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /usr/local)
-FFMPEG_PREFIX := $(shell brew --prefix ffmpeg)
-X264_PREFIX := $(shell brew --prefix x264)
+FFMPEG_PREFIX ?= $(shell brew --prefix ffmpeg)
+X264_PREFIX ?= $(shell brew --prefix x264)
 
 CXXFLAGS := -O3 -mcpu=native -std=c++20 -Wall -Wextra -Wno-unused-parameter \
 	-I$(FFMPEG_PREFIX)/include -I$(X264_PREFIX)/include
