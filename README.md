@@ -2,6 +2,22 @@
 
 The goal of `ffturbo` is to be the fastest possible video re-encoding and re-rendering tool optimized for Apple Silicon hardware.
 
+## Install
+
+Requires macOS on Apple Silicon (`arm64`) with Xcode Command Line Tools (`xcode-select --install`):
+
+```sh
+brew install davidondrej/tap/ffturbo
+```
+
+Upgrade later with `brew upgrade ffturbo`.
+
+To link the bundled AI agent skills globally after a Homebrew install:
+
+```sh
+mkdir -p ~/.agents/skills && ln -sfn "$(brew --prefix)/share/ffturbo/skills/"* ~/.agents/skills/
+```
+
 ## Philosophy: from scratch for Apple Silicon
 
 Apple Silicon hardware is the only real limit. Existing media tools and wrappers leave most of the chip idle. FFmpeg picks either CPU or VideoToolbox, ignores the GPU for scaling, and bottlenecks hardware HEVC decoding through a synchronous wrapper.
@@ -79,15 +95,9 @@ ffturbo input.mp4 -o out.mp4 --mode x264 --preset medium
 
 Run `ffturbo --help` for all options and worker tuning flags.
 
-## Install
+## Build from source
 
-Requires macOS on Apple Silicon (`arm64`):
-
-```sh
-brew install davidondrej/tap/ffturbo
-```
-
-Or build from source (requires Xcode Command Line Tools and Homebrew `ffmpeg` + `x264`):
+Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools (`clang++`), and Homebrew `ffmpeg` + `x264`:
 
 ```sh
 brew install ffmpeg x264
