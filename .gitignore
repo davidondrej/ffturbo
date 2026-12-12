@@ -29,6 +29,7 @@ bin/
 *.wav
 *.aac
 *.png
+!docs/assets/*.png
 *.jpg
 *.jpeg
 
