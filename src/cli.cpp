@@ -57,6 +57,7 @@ static bool parse_range(const std::string& s, TimeRange& r, bool allow_end = tru
 
 void print_usage(FILE* out) {
     fprintf(out,
+        "ffturbo — Apple Silicon video engine\n\n"
         "Usage: ffturbo <input> [options]\n"
         "       ffturbo probe <input> [--json]\n\n"
         "Options:\n"

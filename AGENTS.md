@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for AI coding agents working in `ffturbo`.
+Instructions for AI coding agents working on `ffturbo`, an Apple Silicon video engine.
 
 ## Core engineering philosophy (ADR 0001)
 

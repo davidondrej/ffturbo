@@ -1,6 +1,6 @@
 # ffturbo
 
-The goal of `ffturbo` is to be the fastest possible video re-encoding and re-rendering tool optimized for Apple Silicon hardware.
+`ffturbo` is an **Apple Silicon video engine** — built from scratch to be the fastest possible way to re-encode, scale, and cut video on M-series Macs.
 
 ![ffturbo vs ffmpeg benchmark on Apple M3 Max](docs/assets/ffturbo-vs-ffmpeg.png)
 
