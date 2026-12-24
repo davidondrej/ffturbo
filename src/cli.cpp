@@ -82,6 +82,15 @@ void print_usage(FILE* out) {
         "  --dec-workers/--dec-threads/--enc-workers/--vt-encoders <n>\n");
 }
 
+// The only error exit. Safe from any thread: the first caller wins
+void die(const Config& cfg, const std::string& msg, bool hint) {
+    static std::mutex once; once.lock();
+    if (cfg.json) printf("{\"ok\":false,\"error\":\"%s\"}\n", json_escape(msg).c_str());
+    else fprintf(stderr, "Error: %s%s\n", msg.c_str(), hint ? "\nRun `ffturbo --help` for usage." : "");
+    fflush(stdout);
+    _exit(1);
+}
+
 bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
     if (argc < 2) { cfg.show_help = true; return true; }
     for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "--json") cfg.json = true;
@@ -270,11 +279,24 @@ bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err
     int64_t t1 = (cfg.trim_end_s < 0.0) ? dur_us : std::clamp<int64_t>((int64_t)std::llround(cfg.trim_end_s * 1e6), 0, dur_us);
     if (t1 <= t0) { err = "Trim range is empty"; return false; }
 
+    // --fast-cut copies whole GOPs: trims snap outward, but a cut off the keyframes would leave footage in
+    const int64_t tol = cfg.fast_cut ? av_rescale_q(m.vinfo.frame_dur_ticks, m.vinfo.time_base, {1, 1000000}) / 2 : 0;
     std::vector<KeepRange> keep{{t0, t1, 0}};
     for (const auto& c : cfg.cuts) {
         int64_t cs = std::clamp<int64_t>((int64_t)std::llround(c.start_s * 1e6), 0, dur_us);
         int64_t ce = (c.end_s < 0.0) ? dur_us : std::clamp<int64_t>((int64_t)std::llround(c.end_s * 1e6), 0, dur_us);
         if (ce <= cs) continue;
+        if (cfg.fast_cut) {
+            int64_t lo = 0, hi = dur_us;
+            for (const auto& g : m.gops) {
+                if (g.start_us <= cs + tol) lo = g.start_us;
+                else if (g.start_us >= ce - tol) { hi = g.start_us; break; }
+            }
+            if (cs - lo > tol || hi - ce > tol) {
+                err = "--fast-cut only cuts on keyframes. Use --cut " + std::to_string(lo / 1e6) + "-" + std::to_string(hi / 1e6) + ", or drop --fast-cut for an exact cut";
+                return false;
+            }
+        }
         std::vector<KeepRange> next;
         for (const auto& k : keep) {
             if (ce <= k.start_us || cs >= k.end_us) { next.push_back(k); continue; }
@@ -291,7 +313,7 @@ bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err
         for (const auto& k : keep) {
             int64_t s = -1, e = -1;
             for (const auto& g : m.gops) {
-                if (g.end_us <= k.start_us || g.start_us >= k.end_us) continue;
+                if (g.end_us <= k.start_us + tol || g.start_us >= k.end_us - tol) continue;
                 if (s < 0) s = g.start_us;
                 e = g.end_us;
             }
@@ -308,7 +330,7 @@ bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err
     tl.keep = std::move(keep);
 
     AVCodecParameters* vpar = m.in_fmt->streams[m.vidx]->codecpar;
-    bool is_avc1 = (vpar->codec_id == AV_CODEC_ID_H264 && vpar->extradata_size >= 7 && vpar->extradata[0] == 1);
+    bool is_avc1 = m.vinfo.smart_cut_ready;
     tl.smart_passthrough = cfg.fast_cut || (!cfg.wants_reencode() && is_avc1);
     if (tl.smart_passthrough && is_avc1) {
         tl.x264_sps_id = pick_unused_h264_sps_id(vpar->extradata, (size_t)vpar->extradata_size);
@@ -320,7 +342,7 @@ bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err
         int full_seg = -1;
         for (size_t si = 0; si < tl.keep.size(); si++) {
             const auto& k = tl.keep[si];
-            if (g.end_us <= k.start_us || g.start_us >= k.end_us) continue;
+            if (g.end_us <= k.start_us + tol || g.start_us >= k.end_us - tol) continue;
             overlaps = true;
             if (g.start_us >= k.start_us - 500 && g.end_us <= k.end_us + 500) full_seg = (int)si;
         }
@@ -370,7 +392,7 @@ void auto_tune(Config& cfg, const VideoInfo& vi, const Geometry& g, const Timeli
         cfg.vt_encoders = 0;
         if (cfg.enc_workers <= 0) cfg.enc_workers = std::clamp((p_cores * 2) / 3, 2, 12);
     } else {
-        if (cfg.vt_encoders < 0) cfg.vt_encoders = dual_media ? 2 : 1;
+        if (cfg.vt_encoders < 0) cfg.vt_encoders = std::max(g.dst_w, g.dst_h) > 4096 ? 0 : (dual_media ? 2 : 1); // hardware H.264 stops at 4096 px
         if (cfg.enc_workers <= 0) cfg.enc_workers = std::clamp((p_cores * 2) / 3, 2, 12);
     }
 }

@@ -78,6 +78,24 @@ struct ScaleParams {
 };
 constexpr sampler lin(coord::pixel, filter::linear, address::clamp_to_edge);
 
+inline float cubic(float d) {
+    d = fabs(d);
+    return d < 1.0f ? (1.4f * d - 2.4f) * d * d + 1.0f : d < 2.0f ? ((3.0f - 0.6f * d) * d - 4.8f) * d + 2.4f : 0.0f;
+}
+// Crop + scale with the same filter as swscale's SWS_BICUBIC, so GPU- and CPU-decoded GOPs look identical.
+// pos: output pixel center in luma pixels, relative to the padding. sub: 1 for Y, 0.5 for the half-size UV plane.
+inline float2 bicubic(texture2d<float, access::sample> tex, constant ScaleParams& p, float2 pos, float sub) {
+    float2 crop(p.cropX, p.cropY), size(p.cropW, p.cropH), scale = size / float2(p.padW, p.padH), c = sub * (crop + pos * scale);
+    if (all(scale == 1.0f)) return tex.read(uint2(c)).rg;
+    float2 s = max(scale, 1.0f), first = ceil(c - 2.0f * s - 0.5f) + 0.5f; // shrinking widens the filter
+    float3 sum = 0.0f; // r, g, total weight
+    for (float y = first.y; y < c.y + 2.0f * s.y; y++)
+        for (float x = first.x; x < c.x + 2.0f * s.x; x++)
+            sum += cubic((x - c.x) / s.x) * cubic((y - c.y) / s.y) *
+                   float3(tex.read(uint2(clamp(float2(x, y), sub * crop, sub * (crop + size) - 1.0f))).rg, 1.0f);
+    return sum.xy / sum.z;
+}
+
 inline float sample_y(texture2d<float, access::sample> tex, constant ScaleParams& p, uint ox, uint oy) {
     if (kExact2x) {
         float sx = float(ox * 2), sy = float(oy * 2);
@@ -94,15 +112,7 @@ inline float sample_y(texture2d<float, access::sample> tex, constant ScaleParams
     }
     if (ox < p.padX || ox >= p.padX + p.padW || oy < p.padY || oy >= p.padY + p.padH)
         return p.isFullRange ? 0.0f : (16.0f / 255.0f);
-    float scaleX = p.cropW / float(p.padW), scaleY = p.cropH / float(p.padH);
-    float sx = p.cropX + (float(ox - p.padX) + 0.5f) * scaleX;
-    float sy = p.cropY + (float(oy - p.padY) + 0.5f) * scaleY;
-    if (scaleX > 1.35f || scaleY > 1.35f) {
-        float dx = scaleX * 0.25f, dy = scaleY * 0.25f;
-        return 0.25f * (tex.sample(lin, float2(sx - dx, sy - dy)).r + tex.sample(lin, float2(sx + dx, sy - dy)).r +
-                        tex.sample(lin, float2(sx - dx, sy + dy)).r + tex.sample(lin, float2(sx + dx, sy + dy)).r);
-    }
-    return tex.sample(lin, float2(sx, sy)).r;
+    return bicubic(tex, p, float2(ox - p.padX, oy - p.padY) + 0.5f, 1.0f).r;
 }
 
 inline float2 sample_uv(texture2d<float, access::sample> tex, constant ScaleParams& p, uint2 gid) {
@@ -110,9 +120,7 @@ inline float2 sample_uv(texture2d<float, access::sample> tex, constant ScalePara
     uint cx = gid.x * 2, cy = gid.y * 2;
     if (cx < p.padX || cx >= p.padX + p.padW || cy < p.padY || cy >= p.padY + p.padH)
         return float2(128.0f / 255.0f);
-    float sx = p.cropX + (float(cx - p.padX) + 1.0f) * (p.cropW / float(p.padW));
-    float sy = p.cropY + (float(cy - p.padY) + 1.0f) * (p.cropH / float(p.padH));
-    return tex.sample(lin, float2(sx * 0.5f, sy * 0.5f)).rg;
+    return bicubic(tex, p, float2(cx - p.padX, cy - p.padY) + 1.0f, 0.5f);
 }
 
 kernel void scale_to_i420(texture2d<float, access::sample> inY [[texture(0)]],
@@ -152,7 +160,7 @@ kernel void scale_to_nv12(texture2d<float, access::sample> inY [[texture(0)]],
     id<MTLLibrary> lib = [d.dev newLibraryWithSource:src options:nil error:&err];
     if (!lib) return false;
 
-    NSURL* cacheURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"ffturbo_metal_v3.metallib"]];
+    NSURL* cacheURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"ffturbo_metal_v4.metallib"]];
     MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
     bool had_cache = [[NSFileManager defaultManager] fileExistsAtPath:cacheURL.path];
     if (had_cache) ad.url = cacheURL;

@@ -139,7 +139,6 @@ static void set_vt_color(VTCompressionSessionRef sess, const VideoInfo& vi) {
 void run_vt_encoder(Pipeline& p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     bool is_hevc = (p.cfg.codec == OutCodec::HEVC);
-    bool vt_only = (p.cfg.enc_workers == 0);
     int32_t tb_den = p.media.vinfo.time_base.den;
     int64_t frame_dur = (p.cfg.target_fps > 0.0)
                         ? std::max<int64_t>(1, (int64_t)std::llround((double)tb_den / p.cfg.target_fps))
@@ -180,7 +179,7 @@ void run_vt_encoder(Pipeline& p) {
             }
             vc->cv->notify_one();
         }, &vctx, &esess);
-    if (!esess) return;
+    if (!esess) die(p.cfg, "Hardware encoder rejected " + std::to_string(p.geom.dst_w) + "x" + std::to_string(p.geom.dst_h) + " (try --codec hevc or --mode x264)");
 
     VTSessionSetProperty(esess, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
     VTSessionSetProperty(esess, kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse);
@@ -191,12 +190,10 @@ void run_vt_encoder(Pipeline& p) {
     set_vt_color(esess, p.media.vinfo);
 
     if (p.cfg.bitrate_bps > 0) {
-        int br = (int)std::min<int64_t>(p.cfg.bitrate_bps, INT32_MAX);
-        CFNumberRef brn = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
-        VTSessionSetProperty(esess, kVTCompressionPropertyKey_AverageBitRate, brn);
-        CFRelease(brn);
-        NSArray* limits = @[@((int64_t)(p.cfg.bitrate_bps * 1.5 / 8)), @(1.0)];
-        VTSessionSetProperty(esess, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+        // VariableBitRate (macOS 26+, hence the raw key) holds the target on calm footage, where AverageBitRate undershoots
+        NSNumber* rate = @(std::min<int64_t>(p.cfg.bitrate_bps, INT32_MAX));
+        if (VTSessionSetProperty(esess, CFSTR("VariableBitRate"), (__bridge CFNumberRef)rate) != noErr)
+            VTSessionSetProperty(esess, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)rate);
     } else {
         float qual = crf_to_vt_quality(p.cfg.crf, is_hevc);
         CFNumberRef qn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &qual);
@@ -213,21 +210,7 @@ void run_vt_encoder(Pipeline& p) {
     NSDictionary* forceKey = @{ (id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
     int64_t vt_seq = 0;
 
-    while (true) {
-        ScaledGop sg;
-        {
-            std::unique_lock<std::mutex> lk(p.q_mtx);
-            auto done_pred = [&]() { return !p.vt_eq.empty() || (vt_only ? p.all_decode_done.load() : p.hw_dec_finished.load()); };
-            p.q_cv.wait(lk, done_pred);
-            if (p.vt_eq.empty()) {
-                if (vt_only ? p.all_decode_done.load() : p.hw_dec_finished.load()) break;
-                continue;
-            }
-            sg = std::move(p.vt_eq.front());
-            p.vt_eq.pop_front();
-        }
-        p.q_cv.notify_all();
-
+    for (ScaledGop sg; p.pop_gop(p.vt_eq, sg);) {
         p.encoded_gops[sg.gop_index].pkts.reserve(sg.frames.size());
         for (size_t i = 0; i < sg.frames.size(); i++) {
             {
@@ -249,6 +232,7 @@ void run_vt_encoder(Pipeline& p) {
             }
         }
         p.vt_gops_encoded.fetch_add(1, std::memory_order_relaxed);
+        p.update([&]() { p.live_gops--; });
     }
 
     VTCompressionSessionCompleteFrames(esess, kCMTimeInvalid);
@@ -300,7 +284,7 @@ struct DirectX264Worker {
             param.rc.i_vbv_buffer_size = kbps * 2;
         } else {
             param.rc.i_rc_method = X264_RC_CRF;
-            param.rc.f_rf_constant = (float)cfg.crf;
+            param.rc.f_rf_constant = (float)std::max(1, cfg.crf); // 0 would switch to lossless 4:4:4
         }
 
         param.vui.i_colorprim = (vi.color_primaries != AVCOL_PRI_UNSPECIFIED) ? vi.color_primaries : 1;
@@ -425,7 +409,7 @@ struct DirectX264Worker {
 void run_x264_encoder(Pipeline& p, int sps_id) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     DirectX264Worker x264;
-    if (!x264.init(p.cfg, p.geom, p.media.vinfo, sps_id)) return;
+    if (!x264.init(p.cfg, p.geom, p.media.vinfo, sps_id)) die(p.cfg, "x264 failed to start");
     {
         std::lock_guard<std::mutex> lk(p.hdr_mtx);
         if (p.shared_x264_parts.sps.empty()) p.shared_x264_parts = x264.headerParts;
@@ -435,21 +419,12 @@ void run_x264_encoder(Pipeline& p, int sps_id) {
                       ? std::max<int64_t>(1, (int64_t)std::llround((double)p.media.vinfo.time_base.den / p.cfg.target_fps))
                       : p.media.vinfo.frame_dur_ticks;
 
-    while (true) {
-        ScaledGop sg;
-        {
-            std::unique_lock<std::mutex> lk(p.q_mtx);
-            p.q_cv.wait(lk, [&]() { return !p.cpu_eq.empty() || p.all_decode_done.load(); });
-            if (p.cpu_eq.empty()) { if (p.all_decode_done.load()) break; continue; }
-            sg = std::move(p.cpu_eq.front());
-            p.cpu_eq.pop_front();
-        }
-        p.q_cv.notify_all();
-
+    for (ScaledGop sg; p.pop_gop(p.cpu_eq, sg);) {
         x264.feed_gop(sg, p.geom, def_dur, p.encoded_gops);
         if (sg.heap_arena) p.release_arena(std::move(sg.heap_arena));
         else for (auto& sf : sg.frames) p.metal.release_i420(sf.mtl_buf);
         p.x264_gops_encoded.fetch_add(1, std::memory_order_relaxed);
+        p.update([&]() { p.live_gops--; });
     }
     x264.flush_all(p.encoded_gops);
 }

@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <thread>
 
 namespace ffturbo {
 
@@ -102,22 +101,14 @@ static void filter_remap_gop(std::vector<std::pair<int64_t, T>>& frames, std::ve
 void run_hw_decoder(Pipeline& p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     const AVCodecParameters* vpar = p.media.in_fmt->streams[p.media.vidx]->codecpar;
+    // Open GOPs borrow frames from the GOP before, which only the CPU decoders pre-roll
+    if (std::any_of(p.media.gops.begin(), p.media.gops.end(), [](const Gop& g) { return !g.closed_gop; })) return;
     CMVideoFormatDescriptionRef fmt = make_vt_fmt(vpar);
-
-    auto finish = [&]() {
-        p.t_hw_end.store(now_sec() - p.t_proc0);
-        p.hw_dec_finished.store(true);
-        if (p.active_decoders.fetch_sub(1) == 1) {
-            p.all_decode_done.store(true);
-            p.t_dec_end.store(now_sec() - p.t_proc0);
-        }
-        p.q_cv.notify_all();
-    };
-    if (!fmt) { finish(); return; }
+    if (!fmt) return;
 
     struct Bucket {
         std::mutex mtx;
-        size_t expected = 0, gop_index = 0, frame_offset = 0;
+        size_t expected = 0;
         bool route_to_vt = false;
         std::vector<std::pair<int64_t, CVPixelBufferRef>> frames;
     };
@@ -135,57 +126,39 @@ void run_hw_decoder(Pipeline& p) {
     cb.decompressionOutputCallback = [](void* refcon, void* srcRef, OSStatus st, VTDecodeInfoFlags,
                                         CVImageBufferRef img, CMTime pts, CMTime) {
         auto* c = (CbCtx*)refcon;
-        size_t gi = (uintptr_t)srcRef;
+        size_t gi = (uintptr_t)srcRef >> 1;
+        bool hidden = (uintptr_t)srcRef & 1;
         auto& b = (*c->buckets)[gi];
-        bool ready = false, to_vt = false;
-        size_t foff = 0;
         std::vector<std::pair<int64_t, CVPixelBufferRef>> completed;
         {
             std::lock_guard<std::mutex> lk(b.mtx);
-            if (st != noErr || !img) {
-                if (b.expected > 0) b.expected--;
+            if (st != noErr || !img || hidden) {
+                b.expected--;
             } else {
                 CVPixelBufferRetain(img);
                 b.frames.emplace_back(pts.value, img);
             }
-            if (b.frames.size() >= b.expected) {
-                ready = !b.frames.empty();
-                completed.swap(b.frames);
-                to_vt = b.route_to_vt;
-                foff = b.frame_offset;
-                if (!ready) { c->inflight_hw->fetch_sub(1, std::memory_order_relaxed); c->p->q_cv.notify_all(); }
-            }
+            if (b.frames.size() < b.expected) return;
+            completed.swap(b.frames);
         }
-        if (ready) {
-            std::sort(completed.begin(), completed.end(), [](const auto& a, const auto& d) { return a.first < d.first; });
-            if (c->p->cfg.target_fps > 0.0) {
-                resample_gop_fps(completed, c->p->media.gops[gi], c->p->media.vinfo, c->p->cfg.target_fps,
-                                 [](CVPixelBufferRef pb) { CVPixelBufferRetain(pb); },
-                                 [](CVPixelBufferRef pb) { CVPixelBufferRelease(pb); });
-            }
-            std::vector<bool> fkeys;
-            filter_remap_gop(completed, fkeys, c->p->tl, c->p->media.vinfo,
-                             [](CVPixelBufferRef pb) { CVPixelBufferRelease(pb); });
-            if (completed.empty()) {
-                c->inflight_hw->fetch_sub(1, std::memory_order_relaxed);
-                c->p->q_cv.notify_all();
-                return;
-            }
-            c->p->inflight_metal.fetch_add(1, std::memory_order_relaxed);
-            auto fkPtr = std::make_shared<std::vector<bool>>(std::move(fkeys));
-            c->p->metal.scale_nv12_gop_async(gi, foff, std::move(completed), to_vt, [c, to_vt, fkPtr](ScaledGop&& sg) {
-                for (size_t k = 0; k < sg.frames.size() && k < fkPtr->size(); k++) sg.frames[k].force_key = (*fkPtr)[k];
-                {
-                    std::lock_guard<std::mutex> lk(c->p->q_mtx);
-                    if (to_vt) c->p->vt_eq.push_back(std::move(sg));
-                    else c->p->cpu_eq.push_back(std::move(sg));
-                }
-                c->p->hw_gops_decoded.fetch_add(1, std::memory_order_relaxed);
-                c->p->inflight_metal.fetch_sub(1, std::memory_order_relaxed);
-                c->inflight_hw->fetch_sub(1, std::memory_order_relaxed);
-                c->p->q_cv.notify_all();
-            });
-        }
+        const Gop& g = c->p->media.gops[gi];
+        c->p->frames_due -= (int64_t)completed.size();
+        std::sort(completed.begin(), completed.end(), [](const auto& a, const auto& d) { return a.first < d.first; });
+        resample_gop_fps(completed, g, c->p->media.vinfo, c->p->cfg.target_fps,
+                         [](CVPixelBufferRef pb) { CVPixelBufferRetain(pb); },
+                         [](CVPixelBufferRef pb) { CVPixelBufferRelease(pb); });
+        std::vector<bool> fkeys;
+        filter_remap_gop(completed, fkeys, c->p->tl, c->p->media.vinfo,
+                         [](CVPixelBufferRef pb) { CVPixelBufferRelease(pb); });
+        c->p->frames_due += (int64_t)completed.size();
+        if (completed.empty()) { c->p->update([&]() { c->p->live_gops--; (*c->inflight_hw)--; }); return; }
+        auto fkPtr = std::make_shared<std::vector<bool>>(std::move(fkeys));
+        bool to_vt = b.route_to_vt;
+        c->p->metal.scale_nv12_gop_async(gi, g.frame_offset, std::move(completed), to_vt, [c, to_vt, fkPtr](ScaledGop&& sg) {
+            for (size_t k = 0; k < sg.frames.size() && k < fkPtr->size(); k++) sg.frames[k].force_key = (*fkPtr)[k];
+            c->p->hw_gops_decoded.fetch_add(1, std::memory_order_relaxed);
+            c->p->update([&]() { (to_vt ? c->p->vt_eq : c->p->cpu_eq).push_back(std::move(sg)); (*c->inflight_hw)--; });
+        });
     };
     cb.decompressionOutputRefCon = &cbCtx;
 
@@ -205,32 +178,22 @@ void run_hw_decoder(Pipeline& p) {
     VTDecompressionSessionRef sess = nullptr;
     OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt, (__bridge CFDictionaryRef)decSpec,
                                                (__bridge CFDictionaryRef)dstAttrs, &cb, &sess);
-    if (st != noErr || !sess) { CFRelease(fmt); finish(); return; }
+    if (st != noErr || !sess) { CFRelease(fmt); return; }
 
     VTSessionSetProperty(sess, kVTDecompressionPropertyKey_RealTime, kCFBooleanFalse);
     VTSessionSetProperty(sess, kVTDecompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse);
 
     int32_t tb_den = p.media.vinfo.time_base.den;
     bool vt_only = (p.cfg.enc_workers == 0);
-    size_t n_work = p.tl.decode_gops.size(), max_q = p.max_queue_gops();
+    size_t n_work = p.tl.decode_gops.size(), wi = 0;
+    auto wait_inflight = [&](int max) { std::unique_lock<std::mutex> lk(p.q_mtx); p.q_cv.wait(lk, [&]() { return inflight_hw <= max; }); };
 
-    while (true) {
-        {
-            std::unique_lock<std::mutex> lk(p.q_mtx);
-            p.q_cv.wait(lk, [&]() {
-                size_t inf = (size_t)inflight_hw.load(std::memory_order_relaxed);
-                return inf < 4 && (vt_only ? (p.vt_eq.size() + inf) < max_q : (p.cpu_eq.size() + p.vt_eq.size() + inf) < max_q);
-            });
-        }
-        size_t wi = p.decode_next.fetch_add(1);
-        if (wi >= n_work) break;
+    while (wait_inflight(3), p.claim_gop(wi)) {
         size_t gi = p.tl.decode_gops[wi];
-        inflight_hw.fetch_add(1, std::memory_order_relaxed);
+        inflight_hw++;
         const auto& g = p.media.gops[gi];
         auto& b = buckets[gi];
         b.expected = g.end_idx - g.start_idx;
-        b.gop_index = gi;
-        b.frame_offset = g.frame_offset;
         {
             std::lock_guard<std::mutex> lk(p.q_mtx);
             bool before_tail = (wi + 8 < n_work);
@@ -254,34 +217,25 @@ void run_hw_decoder(Pipeline& p) {
             CMSampleBufferRef sb = nullptr;
             CMSampleBufferCreateReady(kCFAllocatorDefault, bb, fmt, 1, 1, &timing, 1, &sz, &sb);
             VTDecodeInfoFlags fl = 0;
-            VTDecompressionSessionDecodeFrame(sess, sb, kVTDecodeFrame_EnableAsynchronousDecompression, (void*)(uintptr_t)gi, &fl);
+            void* ref = (void*)(uintptr_t)(gi << 1 | !!(pkt->flags & AV_PKT_FLAG_DISCARD));
+            OSStatus dst = VTDecompressionSessionDecodeFrame(sess, sb, kVTDecodeFrame_EnableAsynchronousDecompression, ref, &fl);
+            if (dst != noErr) cb.decompressionOutputCallback(&cbCtx, ref, dst, 0, nullptr, kCMTimeInvalid, kCMTimeInvalid); // VT skips it on error
             CFRelease(sb); CFRelease(bb);
         }
     }
 
     VTDecompressionSessionWaitForAsynchronousFrames(sess);
+    wait_inflight(0); // the scaler still uses cbCtx
     VTDecompressionSessionInvalidate(sess);
     CFRelease(sess);
     CFRelease(fmt);
-    // Clean up any partial buckets if the stream ended with dropped frames
-    for (auto& b : buckets) {
-        std::lock_guard<std::mutex> lk(b.mtx);
-        for (auto& pr : b.frames) CVPixelBufferRelease(pr.second);
-        b.frames.clear();
-    }
-    while (p.inflight_metal.load() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    finish();
 }
 
 void run_cpu_decoder(Pipeline& p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     const AVCodecParameters* vpar = p.media.in_fmt->streams[p.media.vidx]->codecpar;
     const AVCodec* dec = avcodec_find_decoder(vpar->codec_id);
-    if (!dec) {
-        if (p.active_decoders.fetch_sub(1) == 1) { p.all_decode_done.store(true); p.t_dec_end.store(now_sec() - p.t_proc0); }
-        p.q_cv.notify_all();
-        return;
-    }
+    if (!dec) return;
 
     AVCodecContext* dctx = avcodec_alloc_context3(dec);
     avcodec_parameters_to_context(dctx, vpar);
@@ -292,20 +246,15 @@ void run_cpu_decoder(Pipeline& p) {
     AVFrame* frame = av_frame_alloc();
     CpuScaler scaler(p.geom, p.media.vinfo.color_range == AVCOL_RANGE_JPEG);
     bool vt_only = (p.cfg.enc_workers == 0);
-    size_t frame_bytes = p.geom.frame_bytes(), max_q = p.max_queue_gops();
+    size_t frame_bytes = p.geom.frame_bytes(), wi = 0;
 
-    while (true) {
-        {
-            std::unique_lock<std::mutex> lk(p.q_mtx);
-            p.q_cv.wait(lk, [&]() { return (vt_only ? p.vt_eq.size() < max_q : p.cpu_eq.size() < max_q); });
-        }
-        size_t wi = p.decode_next.fetch_add(1);
-        if (wi >= p.tl.decode_gops.size()) break;
+    while (p.claim_gop(wi)) {
         size_t gi = p.tl.decode_gops[wi];
 
         const auto& g = p.media.gops[gi];
         avcodec_flush_buffers(dctx);
         size_t nF = g.end_idx - g.start_idx;
+        size_t from = (g.closed_gop || gi == 0) ? g.start_idx : p.media.gops[gi - 1].start_idx; // pre-roll open GOPs
         auto arena = p.acquire_arena(nF);
 
         std::vector<std::pair<int64_t, size_t>> order;
@@ -313,15 +262,16 @@ void run_cpu_decoder(Pipeline& p) {
         size_t slot = 0;
         auto drain = [&]() {
             while (avcodec_receive_frame(dctx, frame) == 0) {
+                int64_t fpts = (frame->pts != AV_NOPTS_VALUE) ? frame->pts : frame->best_effort_timestamp;
+                if (from != g.start_idx && fpts < g.start_pts) continue;
                 if ((slot + 1) * frame_bytes > arena->size()) arena->resize((slot + 8) * frame_bytes);
                 uint8_t* dst = arena->data() + slot * frame_bytes;
                 scaler.scale_to_i420(frame, dst);
-                int64_t fpts = (frame->pts != AV_NOPTS_VALUE) ? frame->pts : frame->best_effort_timestamp;
                 order.emplace_back(fpts, slot);
                 slot++;
             }
         };
-        for (size_t i = g.start_idx; i < g.end_idx; i++) { avcodec_send_packet(dctx, p.media.vpkts[i]); drain(); }
+        for (size_t i = from; i < g.end_idx; i++) { avcodec_send_packet(dctx, p.media.vpkts[i]); drain(); }
         avcodec_send_packet(dctx, nullptr);
         drain();
 
@@ -331,7 +281,8 @@ void run_cpu_decoder(Pipeline& p) {
         }
         std::vector<bool> fkeys;
         filter_remap_gop(order, fkeys, p.tl, p.media.vinfo, [](size_t) {});
-        if (order.empty()) { p.release_arena(std::move(arena)); continue; }
+        p.frames_due += (int64_t)order.size() - (int64_t)slot;
+        if (order.empty()) { p.release_arena(std::move(arena)); p.update([&]() { p.live_gops--; }); continue; }
 
         ScaledGop sg;
         sg.gop_index = gi;
@@ -348,10 +299,6 @@ void run_cpu_decoder(Pipeline& p) {
                 sg.frames[i].nv12_pb = p.metal.pack_i420_to_nv12(src_i420);
             }
             p.release_arena(std::move(arena));
-            {
-                std::lock_guard<std::mutex> lk(p.q_mtx);
-                p.vt_eq.push_back(std::move(sg));
-            }
         } else {
             sg.heap_arena = std::move(arena);
             for (size_t i = 0; i < order.size(); i++) {
@@ -359,22 +306,13 @@ void run_cpu_decoder(Pipeline& p) {
                 sg.frames[i].force_key = fkeys[i];
                 sg.frames[i].base = sg.heap_arena->data() + order[i].second * frame_bytes;
             }
-            {
-                std::lock_guard<std::mutex> lk(p.q_mtx);
-                p.cpu_eq.push_back(std::move(sg));
-            }
         }
         p.cpu_gops_decoded.fetch_add(1, std::memory_order_relaxed);
-        p.q_cv.notify_one();
+        p.update([&]() { (vt_only ? p.vt_eq : p.cpu_eq).push_back(std::move(sg)); });
     }
 
     av_frame_free(&frame);
     avcodec_free_context(&dctx);
-    if (p.active_decoders.fetch_sub(1) == 1) {
-        p.all_decode_done.store(true);
-        p.t_dec_end.store(now_sec() - p.t_proc0);
-    }
-    p.q_cv.notify_all();
 }
 
 } // namespace ffturbo

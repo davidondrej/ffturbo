@@ -18,7 +18,7 @@ If missing, build from repo root with `make`.
 
 ## Pick the right cut mode
 
-1. **Instant keyframe cut (`--fast-cut`)** — sub-second lossless stream copy on any codec (H.264 or HEVC). Snaps boundaries to the nearest keyframes; cannot combine with `--scale`, `--crf`, `--bitrate`, `--fps`, or `--codec`.
+1. **Instant keyframe cut (`--fast-cut`)** — sub-second lossless stream copy on any codec (H.264 or HEVC). `--trim` snaps outward to keyframes; `--cut` must land on keyframes, or it exits with the exact range to use. Cannot combine with `--scale`, `--crf`, `--bitrate`, `--fps`, or `--codec`.
 2. **Smart H.264 cut (default when no re-encode flags)** — frame-exact cuts on H.264 (`smart_cut_ready: true`). Interior closed GOPs stream-copy untouched; only boundary GOPs re-encode.
 3. **Cut + encode in one pass** — combine `--trim`/`--cut` with `--scale`, `--crf`, or `--codec`. Dropped GOPs are skipped before decode so cutting speeds up the encode.
 

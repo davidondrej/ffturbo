@@ -324,5 +324,53 @@ for verb in ("encode", "cut", "probe", "benchmark"):
 PY
 PASS=$((PASS + 1))
 
+assert() { # label, then a test command
+  if "${@:2}"; then PASS=$((PASS + 1)); else echo "FAIL [$1]"; FAIL=$((FAIL + 1)); fi
+}
+packets() { ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$1"; }
+gen() { ffmpeg -v error -nostdin -y -f lavfi -i "$@"; }
+gen testsrc2=size=5120x320:rate=30:duration=8 -c:v hevc_videotoolbox -b:v 10M -g 15 -tag:v hvc1 "$TMP/in_5k.mp4" &
+gen testsrc2=size=1280x720:rate=30:duration=8 -c:v libx265 -preset ultrafast -x265-params keyint=60:min-keyint=60:scenecut=0:open-gop=1:bframes=4:log-level=error -tag:v hvc1 "$TMP/in_open.mp4" &
+gen testsrc2=size=1280x720:rate=30:duration=4 -c:v prores_ks -profile:v 2 "$TMP/in_prores.mov" &
+gen "smptehdbars=size=3840x2160:rate=30:duration=6,noise=alls=2:allf=u,drawbox=x=mod(t*60\,3600):y=900:w=160:h=160:t=fill,format=yuv420p" -c:v libx264 -preset ultrafast -crf 8 -g 60 "$TMP/in_calm.mp4" &
+gen testsrc2=size=3840x2160:rate=30:duration=6,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709 -c:v hevc_videotoolbox -b:v 60M -g 30 -tag:v hvc1 "$TMP/in_4k_709.mp4" &
+gen testsrc2=size=1280x720:rate=30:duration=8 -c:v libx264 -preset ultrafast -profile:v high10 -pix_fmt yuv420p10le -g 60 "$TMP/in_h10.mp4" &
+wait
+
+# T22: No frame goes missing: wider than hardware H.264 allows, and open-GOP input (the x265 default)
+for f in 5k open; do
+  "$BIN" "$TMP/in_$f.mp4" -o "$TMP/t22_$f.mp4" -y -q
+  assert "$f keeps every frame" test "$(packets "$TMP/t22_$f.mp4")" = 240
+done
+
+# T23: --fast-cut refuses a cut that would leave footage in, and accepts a keyframe-aligned one
+assert "off-keyframe --fast-cut refused" eval '! "$BIN" "$TMP/in_10s_h264.mp4" -o "$TMP/t23_no.mp4" --cut 2.5-3.5 --fast-cut -y -q 2>/dev/null'
+"$BIN" "$TMP/in_10s_h264.mp4" -o "$TMP/t23.mp4" --cut 2-4 --fast-cut -y -q
+assert "aligned --fast-cut" test "$(packets "$TMP/t23.mp4")" = 240
+
+# T24: All-intra input (ProRes) does not make every output frame a keyframe
+"$BIN" "$TMP/in_prores.mov" -o "$TMP/t24.mp4" -y -q
+assert "ProRes keyframes" test "$(ffprobe -v error -select_streams v -show_entries packet=flags -of csv=p=0 "$TMP/t24.mp4" | grep -c K)" -le 12
+
+# T25: --bitrate holds its target on calm footage
+"$BIN" "$TMP/in_calm.mp4" -o "$TMP/t25.mp4" --codec hevc --bitrate 20M -y -q
+assert "calm bitrate" test "$(ffprobe -v error -select_streams v -show_entries stream=bit_rate -of csv=p=0 "$TMP/t25.mp4")" -ge 10000000
+
+# T26: GPU- and CPU-decoded GOPs scale equally sharp (per-second PSNR against one bicubic reference)
+"$BIN" "$TMP/in_4k_709.mp4" -o "$TMP/t26.mp4" --scale 1440p --codec hevc --crf 9 -y -q
+ffmpeg -v error -nostdin -i "$TMP/t26.mp4" -i "$TMP/in_4k_709.mp4" -lavfi "[0:v]settb=1/30,setpts=N[a];[1:v]scale=2560:1440:flags=bicubic,settb=1/30,setpts=N[b];[a][b]psnr=stats_file=$TMP/t26.log" -f null - 2>/dev/null
+assert "scaler consistency" python3 -c "
+import re, sys
+p = [float(x) for x in re.findall(r'psnr_y:(\S+)', open(sys.argv[1]).read())]
+g = [sum(p[i:i + 30]) / 30 for i in range(0, 180, 30)]
+sys.exit(max(g) - min(g) > 4)" "$TMP/t26.log"
+
+# T27: 10-bit H.264 re-encodes fully, since spliced 8-bit GOPs break QuickTime
+"$BIN" "$TMP/in_h10.mp4" -o "$TMP/t27.mp4" --trim 0.5-7.5 -y -q
+assert "10-bit H.264 cut plays" check_quicktime "$TMP/t27.mp4"
+
+# T28: A failed write (full disk, simulated with a file size limit) is an error
+assert "failed write reported" eval '! (trap "" XFSZ; ulimit -f 500; "$BIN" "$TMP/in_1080_h264.mp4" -o "$TMP/t28.mp4" -y -q 2>/dev/null)'
+
 echo "=== verify.sh: $PASS passed, $FAIL failed ==="
 (( FAIL == 0 ))

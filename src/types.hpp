@@ -15,6 +15,7 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -96,6 +97,7 @@ struct Gop {
     GopAction action = GopAction::Reencode;
     int copy_seg = -1;
     bool closed_gop = true;
+    int64_t shown = 0; // frames a player would show
 };
 
 struct Timeline {
@@ -159,14 +161,17 @@ struct Pipeline {
     const Timeline& tl;
     MetalScaler& metal;
 
-    std::atomic<size_t> decode_next{0};
     std::atomic<int> hw_gops_decoded{0}, cpu_gops_decoded{0}, vt_gops_encoded{0}, x264_gops_encoded{0};
-    std::atomic<int> inflight_metal{0}, active_decoders{0};
-    std::atomic<bool> hw_dec_finished{false}, all_decode_done{false};
+    std::atomic<int64_t> frames_due{0}; // video frames the output must contain: starts as source frames, decoders adjust for cuts and --fps
 
     std::mutex q_mtx, hdr_mtx, arena_mtx;
     std::condition_variable q_cv;
+    // Guarded by q_mtx, changed through update()
     std::deque<ScaledGop> cpu_eq, vt_eq;
+    size_t decode_next = 0;
+    int64_t live_gops = 0, max_live_gops = 1; // claimed by a decoder, not yet encoded
+    bool decode_done = false;
+
     std::vector<EncodedGop> encoded_gops;
     AvccParts shared_x264_parts;
     std::vector<std::shared_ptr<std::vector<uint8_t>>> free_arenas;
@@ -175,11 +180,33 @@ struct Pipeline {
     std::atomic<double> t_hw_end{0}, t_dec_end{0};
 
     Pipeline(const Config& c, const DemuxedMedia& m, const Geometry& g, const Timeline& t, MetalScaler& ms)
-        : cfg(c), media(m), geom(g), tl(t), metal(ms), encoded_gops(m.gops.size()) {}
+        : cfg(c), media(m), geom(g), tl(t), metal(ms), encoded_gops(m.gops.size()) {
+        // Hold enough decoded GOPs to keep every worker busy, within 1/4 of RAM
+        int64_t gop_bytes = (int64_t)m.vinfo.max_gop_frames * std::max(g.src_w * g.src_h, g.dst_w * g.dst_h) * 3 / 2;
+        int64_t ram = (int64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+        max_live_gops = std::clamp<int64_t>(ram / 4 / gop_bytes, 1, c.dec_workers + c.enc_workers + c.vt_encoders + 6);
+    }
 
-    size_t max_queue_gops() const {
-        size_t gop_bytes = std::max<size_t>(1, std::min<size_t>(media.vinfo.max_gop_frames, 90) * geom.frame_bytes());
-        return std::clamp<size_t>((1024ULL << 20) / gop_bytes, 6, 32);
+    // Changes queue state under the lock, so a worker about to sleep can never miss the wake-up
+    template <typename Fn> void update(Fn change) {
+        { std::lock_guard<std::mutex> lk(q_mtx); change(); }
+        q_cv.notify_all();
+    }
+    // Decoders: next index into tl.decode_gops once memory allows, or false when all are taken
+    bool claim_gop(size_t& wi) {
+        std::unique_lock<std::mutex> lk(q_mtx);
+        q_cv.wait(lk, [&]() { return live_gops < max_live_gops; });
+        if (decode_next >= tl.decode_gops.size()) return false;
+        wi = decode_next++; live_gops++;
+        return true;
+    }
+    // Encoders: next decoded GOP, or false once decoding is done and q is empty
+    bool pop_gop(std::deque<ScaledGop>& q, ScaledGop& sg) {
+        std::unique_lock<std::mutex> lk(q_mtx);
+        q_cv.wait(lk, [&]() { return !q.empty() || decode_done; });
+        if (q.empty()) return false;
+        sg = std::move(q.front()); q.pop_front();
+        return true;
     }
 
     std::shared_ptr<std::vector<uint8_t>> acquire_arena(size_t n_frames) {
@@ -201,6 +228,7 @@ struct Pipeline {
 
 bool parse_cli(int argc, char** argv, Config& cfg, std::string& err);
 void print_usage(FILE* out);
+[[noreturn]] void die(const Config& cfg, const std::string& msg, bool hint = false);
 std::string json_escape(const std::string& s);
 void print_probe(const Config& cfg, const DemuxedMedia& m, int64_t file_bytes);
 void print_dry_run(const Config& cfg, const DemuxedMedia& m, const Geometry& g, const Timeline& tl, bool dual_sps, bool out_exists);

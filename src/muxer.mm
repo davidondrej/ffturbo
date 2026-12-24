@@ -46,7 +46,8 @@ bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool meta
     const AVPixFmtDescriptor* pdesc = av_pix_fmt_desc_get((AVPixelFormat)vpar->format);
     m.vinfo.bit_depth = (pdesc && pdesc->nb_components > 0) ? pdesc->comp[0].depth : 8;
     m.vinfo.bitrate_bps = (vpar->bit_rate > 0) ? vpar->bit_rate : std::max<int64_t>(0, m.in_fmt->bit_rate);
-    m.vinfo.smart_cut_ready = (vpar->codec_id == AV_CODEC_ID_H264 && vpar->extradata_size >= 7 && vpar->extradata[0] == 1);
+    m.vinfo.smart_cut_ready = (vpar->codec_id == AV_CODEC_ID_H264 && vpar->extradata_size >= 7 && vpar->extradata[0] == 1 &&
+                               (vpar->format == AV_PIX_FMT_YUV420P || vpar->format == AV_PIX_FMT_YUVJ420P));
 
     if (const AVPacketSideData* sd = av_packet_side_data_get(vpar->coded_side_data, vpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)) {
         if (sd->size >= 36) {
@@ -57,6 +58,9 @@ bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool meta
         }
     }
 
+    // Each GOP becomes a work unit that opens with a keyframe, so merge short ones (ProRes: 1 frame) up to ~1s unless they may be copied
+    bool may_copy = cfg.probe || cfg.fast_cut || (cfg.has_edits() && !cfg.wants_reencode() && m.vinfo.smart_cut_ready);
+    size_t min_gop = may_copy ? 1 : (size_t)std::max(1.0, av_q2d(m.vinfo.fps));
     size_t vcount = 0;
     int64_t first_dur = 0, key_pts = AV_NOPTS_VALUE;
     AVPacket* pkt = av_packet_alloc();
@@ -64,7 +68,7 @@ bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool meta
         if (pkt->stream_index == m.vidx) {
             if (rescale_tb) av_packet_rescale_ts(pkt, orig_tb, m.vinfo.time_base);
             if (vcount == 0 && pkt->duration > 0) first_dur = pkt->duration;
-            if ((pkt->flags & AV_PKT_FLAG_KEY) && vcount > 0) {
+            if ((pkt->flags & AV_PKT_FLAG_KEY) && vcount > 0 && vcount - m.gops.back().start_idx >= min_gop) {
                 m.gops.back().end_idx = vcount;
                 m.gops.push_back({m.gops.size(), vcount, 0, vcount, INT64_MAX, INT64_MIN, 0, 0, GopAction::Reencode, -1, true});
                 key_pts = AV_NOPTS_VALUE;
@@ -79,6 +83,8 @@ bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool meta
                 g.end_pts   = std::max(g.end_pts, pts);
                 if (key_pts != AV_NOPTS_VALUE && pts < key_pts) g.closed_gop = false;
             }
+            // Not shown: frames hidden by an edit list, and open-GOP frames whose references precede the file
+            g.shown += !(pkt->flags & AV_PKT_FLAG_DISCARD) && !(g.index == 0 && pts < key_pts);
             if (!metadata_only) m.vpkts.push_back(av_packet_clone(pkt));
             vcount++;
         } else if (!metadata_only) {
@@ -464,10 +470,11 @@ bool mux_output(const Config& cfg, const DemuxedMedia& m, const Geometry& g, con
     }
 
     av_packet_free(&outPkt);
-    av_write_trailer(outFmt);
-    avio_closep(&outFmt->pb);
+    int trailer = av_write_trailer(outFmt), closed = avio_closep(&outFmt->pb); // closing reports any earlier write error
     avformat_free_context(outFmt);
-    return true;
+    if (trailer >= 0 && closed >= 0) return true;
+    err = "Failed to write " + cfg.out_path + " (disk full?)";
+    return false;
 }
 
 } // namespace ffturbo
