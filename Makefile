@@ -19,10 +19,10 @@ all: ffturbo
 ffturbo: $(OBJS)
 	$(CXX) $(OBJS) -o $@ $(LDFLAGS)
 
-build/%.o: src/%.cpp src/types.hpp | build
+build/%.o: src/%.cpp src/types.hpp src/pq_math.hpp | build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-build/%.o: src/%.mm src/types.hpp src/scaler.hpp | build
+build/%.o: src/%.mm src/types.hpp src/pq_math.hpp src/scaler.hpp src/cpu_scaler_pq.hpp | build
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
 build:
@@ -30,6 +30,10 @@ build:
 
 test: ffturbo
 	./tests/verify.sh ./ffturbo
+
+test-kernels: tests/test_pq_kernels.cpp src/pq_math.hpp src/cpu_scaler_pq.hpp | build
+	$(CXX) -O3 -std=c++20 -Wall -Wextra -Isrc tests/test_pq_kernels.cpp -o build/test_pq_kernels
+	./build/test_pq_kernels
 
 install: ffturbo
 	install -d $(PREFIX)/bin
@@ -42,4 +46,4 @@ install-skills:
 clean:
 	rm -rf build ffturbo
 
-.PHONY: all test install install-skills clean
+.PHONY: all test test-kernels install install-skills clean

@@ -140,8 +140,8 @@ void run_vt_encoder(Pipeline& p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     bool is_hevc = (p.cfg.codec == OutCodec::HEVC);
     int32_t tb_den = p.media.vinfo.time_base.den;
-    int64_t frame_dur = (p.cfg.target_fps > 0.0)
-                        ? std::max<int64_t>(1, (int64_t)std::llround((double)tb_den / p.cfg.target_fps))
+    int64_t frame_dur = p.cfg.has_target_fps()
+                        ? pq::frame_dur_ticks(pq::make_rat(p.media.vinfo.time_base.num, tb_den), p.cfg.target_fps)
                         : p.media.vinfo.frame_dur_ticks;
 
     NSDictionary* encSpec = @{
@@ -253,7 +253,9 @@ struct DirectX264Worker {
     bool init(const Config& cfg, const Geometry& g, const VideoInfo& vi, int sps_id) {
         x264_param_t param;
         x264_param_default_preset(&param, cfg.preset.c_str(), nullptr);
-        AVRational fps = (cfg.target_fps > 0.0) ? av_d2q(cfg.target_fps, 100000) : vi.fps;
+        AVRational fps = cfg.has_target_fps()
+                         ? AVRational{(int)cfg.target_fps.num, (int)cfg.target_fps.den}
+                         : vi.fps;
         if (fps.num <= 0 || fps.den <= 0) fps = {30, 1};
 
         param.i_csp = X264_CSP_I420;
@@ -280,7 +282,7 @@ struct DirectX264Worker {
             int kbps = std::max(50, (int)(cfg.bitrate_bps / 1000));
             param.rc.i_rc_method = X264_RC_ABR;
             param.rc.i_bitrate = kbps;
-            param.rc.i_vbv_max_bitrate = (int)(kbps * 1.5);
+            param.rc.i_vbv_max_bitrate = (kbps * 3) / 2;
             param.rc.i_vbv_buffer_size = kbps * 2;
         } else {
             param.rc.i_rc_method = X264_RC_CRF;
@@ -415,8 +417,8 @@ void run_x264_encoder(Pipeline& p, int sps_id) {
         if (p.shared_x264_parts.sps.empty()) p.shared_x264_parts = x264.headerParts;
     }
 
-    int64_t def_dur = (p.cfg.target_fps > 0.0)
-                      ? std::max<int64_t>(1, (int64_t)std::llround((double)p.media.vinfo.time_base.den / p.cfg.target_fps))
+    int64_t def_dur = p.cfg.has_target_fps()
+                      ? pq::frame_dur_ticks(pq::make_rat(p.media.vinfo.time_base.num, p.media.vinfo.time_base.den), p.cfg.target_fps)
                       : p.media.vinfo.frame_dur_ticks;
 
     for (ScaledGop sg; p.pop_gop(p.cpu_eq, sg);) {

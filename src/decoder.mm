@@ -45,30 +45,29 @@ static CMVideoFormatDescriptionRef make_vt_fmt(const AVCodecParameters* par) {
     return (st == noErr) ? fmt : nullptr;
 }
 
-// Resample sorted (pts, T) frames onto global target_fps grid for a single GOP
+// Resample sorted (pts, T) frames onto exact global target_fps rational grid for a single GOP
 template <typename T, typename RetainFn, typename ReleaseFn>
 static void resample_gop_fps(std::vector<std::pair<int64_t, T>>& frames,
-                             const Gop& g, const VideoInfo& vi, double target_fps,
+                             const Gop& g, const VideoInfo& vi, pq::Rat64 target_fps,
                              RetainFn retain_fn, ReleaseFn release_fn) {
-    if (target_fps <= 0.0 || frames.empty()) return;
-    double step = (double)vi.time_base.den / ((double)vi.time_base.num * target_fps);
-    if (step <= 0.0) return;
-
-    int64_t k_start = (int64_t)std::ceil(((double)g.start_pts - (double)vi.first_pts - 1e-6) / step);
-    int64_t k_end   = (int64_t)std::ceil(((double)g.end_pts   - (double)vi.first_pts - 1e-6) / step);
-    if (k_end <= k_start) k_end = k_start + 1;
+    if (target_fps.num <= 0 || frames.empty()) return;
+    pq::Rat64 tb = pq::make_rat(vi.time_base.num, vi.time_base.den);
+    int64_t k_start = 0, k_end = 0;
+    if (!pq::resample_grid_bounds(g.start_pts, g.end_pts, vi.first_pts, tb, target_fps, k_start, k_end)) return;
 
     std::vector<std::pair<int64_t, T>> out;
-    out.reserve((size_t)(k_end - k_start));
-    size_t src_i = 0;
-    for (int64_t k = k_start; k < k_end; k++) {
-        int64_t t_pts = vi.first_pts + (int64_t)std::llround((double)k * step);
-        while (src_i + 1 < frames.size() &&
-               std::llabs(frames[src_i + 1].first - t_pts) <= std::llabs(frames[src_i].first - t_pts)) {
-            src_i++;
+    if (k_end > k_start) {
+        out.reserve((size_t)(k_end - k_start));
+        size_t src_i = 0;
+        for (int64_t k = k_start; k < k_end; k++) {
+            int64_t t_pts = pq::grid_pts(vi.first_pts, k, tb, target_fps);
+            while (src_i + 1 < frames.size() &&
+                   std::llabs(frames[src_i + 1].first - t_pts) <= std::llabs(frames[src_i].first - t_pts)) {
+                src_i++;
+            }
+            retain_fn(frames[src_i].second);
+            out.emplace_back(t_pts, frames[src_i].second);
         }
-        retain_fn(frames[src_i].second);
-        out.emplace_back(t_pts, frames[src_i].second);
     }
     for (auto& pr : frames) release_fn(pr.second);
     frames.swap(out);
@@ -276,7 +275,7 @@ void run_cpu_decoder(Pipeline& p) {
         drain();
 
         std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        if (p.cfg.target_fps > 0.0) {
+        if (p.cfg.has_target_fps()) {
             resample_gop_fps(order, g, p.media.vinfo, p.cfg.target_fps, [](size_t) {}, [](size_t) {});
         }
         std::vector<bool> fkeys;

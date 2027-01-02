@@ -60,7 +60,7 @@ bool demux_input(const Config& cfg, DemuxedMedia& m, std::string& err, bool meta
 
     // Each GOP becomes a work unit that opens with a keyframe, so merge short ones (ProRes: 1 frame) up to ~1s unless they may be copied
     bool may_copy = cfg.probe || cfg.fast_cut || (cfg.has_edits() && !cfg.wants_reencode() && m.vinfo.smart_cut_ready);
-    size_t min_gop = may_copy ? 1 : (size_t)std::max(1.0, av_q2d(m.vinfo.fps));
+    size_t min_gop = may_copy ? 1 : (size_t)std::max<int64_t>(1, m.vinfo.fps.num / std::max(1, m.vinfo.fps.den));
     size_t vcount = 0;
     int64_t first_dur = 0, key_pts = AV_NOPTS_VALUE;
     AVPacket* pkt = av_packet_alloc();
@@ -164,27 +164,15 @@ static AVCodecContext* open_aac_encoder(const AVCodecParameters* par) {
 
 static void apply_audio_fade(uint8_t** data, AVSampleFormat fmt, int ch, int off, int len,
                              int64_t pos0, int64_t s0, int64_t s1, int fade_n, bool fade_in, bool fade_out) {
-    if ((!fade_in && !fade_out) || fade_n <= 0) return;
-    bool planar = av_sample_fmt_is_planar(fmt);
-    for (int i = 0; i < len; i++) {
-        int64_t p = pos0 + i;
-        float g = 1.0f;
-        if (fade_in  && p < s0 + fade_n) g = std::min(g, (float)(p - s0) / (float)fade_n);
-        if (fade_out && p >= s1 - fade_n) g = std::min(g, (float)(s1 - 1 - p) / (float)fade_n);
-        if (g >= 0.9999f) continue;
-        g = std::clamp(g, 0.0f, 1.0f);
-        int idx = off + i;
-        if (fmt == AV_SAMPLE_FMT_S16) {
-            int16_t* s = (int16_t*)data[0] + idx * ch;
-            for (int c = 0; c < ch; c++) s[c] = (int16_t)std::lrint(s[c] * g);
-        } else if (fmt == AV_SAMPLE_FMT_FLTP) {
-            for (int c = 0; c < ch; c++) ((float*)data[c])[idx] *= g;
-        } else if (fmt == AV_SAMPLE_FMT_FLT) {
-            float* s = (float*)data[0] + idx * ch;
-            for (int c = 0; c < ch; c++) s[c] *= g;
-        } else if (planar && fmt == AV_SAMPLE_FMT_S16P) {
-            for (int c = 0; c < ch; c++) ((int16_t*)data[c])[idx] = (int16_t)std::lrint(((int16_t*)data[c])[idx] * g);
-        }
+    if (!pq::fade_window_overlaps(pos0, len, s0, s1, fade_n, fade_in, fade_out)) return;
+    if (fmt == AV_SAMPLE_FMT_S16) {
+        pq::apply_fade_s16((int16_t*)data[0], ch, off, len, pos0, s0, s1, fade_n, fade_in, fade_out);
+    } else if (fmt == AV_SAMPLE_FMT_S16P) {
+        pq::apply_fade_s16p((int16_t* const*)data, ch, off, len, pos0, s0, s1, fade_n, fade_in, fade_out);
+    } else if (fmt == AV_SAMPLE_FMT_FLTP) {
+        pq::apply_fade_fltp((float* const*)data, ch, off, len, pos0, s0, s1, fade_n, fade_in, fade_out);
+    } else if (fmt == AV_SAMPLE_FMT_FLT) {
+        pq::apply_fade_flt((float*)data[0], ch, off, len, pos0, s0, s1, fade_n, fade_in, fade_out);
     }
 }
 
@@ -218,8 +206,8 @@ static std::unique_ptr<EncodedAudio> transcode_one_audio(const DemuxedMedia& m, 
     std::vector<SampRange> sranges;
     if (tl.active) {
         for (size_t i = 0; i < tl.keep.size(); i++) {
-            int64_t s0 = (int64_t)std::llround((double)tl.keep[i].start_us * ectx->sample_rate / 1e6);
-            int64_t s1 = (int64_t)std::llround((double)tl.keep[i].end_us   * ectx->sample_rate / 1e6);
+            int64_t s0 = pq::us_to_samples(tl.keep[i].start_us, ectx->sample_rate);
+            int64_t s1 = pq::us_to_samples(tl.keep[i].end_us,   ectx->sample_rate);
             sranges.push_back({s0, s1, i > 0, i + 1 < tl.keep.size()});
         }
     }
@@ -262,7 +250,7 @@ static std::unique_ptr<EncodedAudio> transcode_one_audio(const DemuxedMedia& m, 
                 pos_init = true;
                 if (df->pts != AV_NOPTS_VALUE) {
                     int64_t df_us = av_rescale_q(df->pts, inS->time_base, {1, 1000000}) - vfirst_us;
-                    in_sample_pos = (int64_t)std::llround((double)df_us * ectx->sample_rate / 1e6);
+                    in_sample_pos = pq::us_to_samples(df_us, ectx->sample_rate);
                 }
             }
             int out_n = swr_get_out_samples(swr, df->nb_samples);
@@ -335,7 +323,9 @@ bool mux_output(const Config& cfg, const DemuxedMedia& m, const Geometry& g, con
     AVStream* inV = m.in_fmt->streams[m.vidx];
     AVStream* outV = avformat_new_stream(outFmt, nullptr);
     outV->time_base = m.vinfo.time_base;
-    AVRational out_fps = (cfg.target_fps > 0) ? av_d2q(cfg.target_fps, 100000) : m.vinfo.fps;
+    AVRational out_fps = cfg.has_target_fps()
+                         ? AVRational{(int)cfg.target_fps.num, (int)cfg.target_fps.den}
+                         : m.vinfo.fps;
     outV->avg_frame_rate = outV->r_frame_rate = out_fps;
 
     if (tl.stream_copy_only) {

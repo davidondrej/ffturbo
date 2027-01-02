@@ -11,6 +11,8 @@ typedef struct __CVBuffer* CVPixelBufferRef;
 
 namespace ffturbo {
 
+namespace pq { class BicubicScalerI420; }
+
 class MetalScaler {
 public:
     MetalScaler();
@@ -47,6 +49,7 @@ private:
     Geometry g_;
     bool full_range_ = false;
     std::vector<int16_t> hbuf_[4];
+    std::unique_ptr<pq::BicubicScalerI420> pq_scaler_;
     SwsContext* sws_ = nullptr;
     int sws_fmt_ = -1, sws_w_ = 0, sws_h_ = 0;
 
