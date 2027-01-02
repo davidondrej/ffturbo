@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pq_math.hpp"
+
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -34,7 +36,7 @@ enum class EngineMode { Turbo, X264, VT };
 enum class AudioMode  { Copy, AAC, None };
 enum class GopAction  { Drop, Copy, Reencode };
 
-struct TimeRange { double start_s = 0.0, end_s = -1.0; }; // end_s < 0 means end-of-file
+struct TimeRange { int64_t start_us = 0, end_us = -1; }; // end_us < 0 means end-of-file
 
 struct KeepRange {
     int64_t start_us = 0, end_us = 0;   // relative to video start (first_pts)
@@ -50,17 +52,18 @@ struct Config {
     int crf = 21;
     bool crf_set = false, codec_set = false, mode_set = false, preset_set = false, audio_set = false;
     int64_t bitrate_bps = 0;
-    double target_fps = 0.0;
-    double trim_start_s = 0.0, trim_end_s = -1.0;
+    pq::Rat64 target_fps{0, 1};
+    int64_t trim_start_us = 0, trim_end_us = -1;
     std::vector<TimeRange> cuts;
     bool fast_cut = false;
     int dec_workers = 0, dec_threads = 0, enc_workers = 0, vt_encoders = -1;
     bool overwrite = false, quiet = false, stats = false, show_help = false;
     bool probe = false, dry_run = false, json = false, show_version = false;
 
-    bool has_edits() const { return trim_start_s > 0.0 || trim_end_s >= 0.0 || !cuts.empty(); }
+    bool has_target_fps() const { return target_fps.num > 0; }
+    bool has_edits() const { return trim_start_us > 0 || trim_end_us >= 0 || !cuts.empty(); }
     bool wants_reencode() const {
-        return !scale_spec.empty() || crf_set || bitrate_bps > 0 || target_fps > 0.0 || codec_set || mode_set || preset_set;
+        return !scale_spec.empty() || crf_set || bitrate_bps > 0 || has_target_fps() || codec_set || mode_set || preset_set;
     }
 };
 

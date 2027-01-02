@@ -11,48 +11,12 @@ namespace ffturbo {
 
 static int even_clamp(int v) { return std::max(2, (v + 1) & ~1); }
 
-static bool parse_bitrate(const std::string& s, int64_t& out) {
-    char* end = nullptr;
-    double val = std::strtod(s.c_str(), &end);
-    if (s.empty() || end == s.c_str() || val <= 0) return false;
-    double mult = 1.0;
-    if (*end) {
-        char u = (char)std::tolower((unsigned char)*end);
-        mult = (u == 'k') ? 1e3 : (u == 'm') ? 1e6 : (u == 'g') ? 1e9 : 0.0;
-        if (mult == 0.0 || (end[1] && std::tolower((unsigned char)end[1]) != 'b')) return false;
-    }
-    out = (int64_t)std::llround(val * mult);
-    return out > 0;
-}
-
-static bool parse_time_sec(const std::string& s, double& out, bool allow_end = false) {
-    if (s.empty()) return false;
-    if (allow_end && (s == "end" || s == "END")) { out = -1.0; return true; }
-    double parts[3]{}; int n = 0;
-    size_t pos = 0;
-    while (pos <= s.size() && n < 3) {
-        size_t c = s.find(':', pos);
-        std::string tok = (c == std::string::npos) ? s.substr(pos) : s.substr(pos, c - pos);
-        char* end = nullptr;
-        double v = std::strtod(tok.c_str(), &end);
-        if (tok.empty() || end != tok.c_str() + tok.size() || v < 0.0) return false;
-        parts[n++] = v;
-        if (c == std::string::npos) break;
-        pos = c + 1;
-    }
-    if (n == 1) out = parts[0];
-    else if (n == 2) out = parts[0] * 60.0 + parts[1];
-    else if (n == 3) out = parts[0] * 3600.0 + parts[1] * 60.0 + parts[2];
-    else return false;
-    return true;
-}
-
 static bool parse_range(const std::string& s, TimeRange& r, bool allow_end = true) {
     size_t dash = s.find('-');
     if (dash == std::string::npos) return false;
-    if (!parse_time_sec(s.substr(0, dash), r.start_s, false)) return false;
-    if (!parse_time_sec(s.substr(dash + 1), r.end_s, allow_end)) return false;
-    return r.end_s < 0.0 || r.end_s > r.start_s;
+    if (!pq::parse_time_us(s.substr(0, dash), r.start_us, false)) return false;
+    if (!pq::parse_time_us(s.substr(dash + 1), r.end_us, allow_end)) return false;
+    return r.end_us < 0 || r.end_us > r.start_us;
 }
 
 void print_usage(FILE* out) {
@@ -119,11 +83,11 @@ bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
         else if (k == "--trim") {
             TimeRange r;
             if (!get_val(i, a, v) || !parse_range(v, r, true)) { err = "Invalid --trim: " + v; return false; }
-            cfg.trim_start_s = r.start_s; cfg.trim_end_s = r.end_s;
+            cfg.trim_start_us = r.start_us; cfg.trim_end_us = r.end_us;
         } else if (k == "--start" || k == "-ss") {
-            if (!get_val(i, a, v) || !parse_time_sec(v, cfg.trim_start_s, false)) { err = "Invalid --start: " + v; return false; }
+            if (!get_val(i, a, v) || !pq::parse_time_us(v, cfg.trim_start_us, false)) { err = "Invalid --start: " + v; return false; }
         } else if (k == "--end" || k == "-to") {
-            if (!get_val(i, a, v) || !parse_time_sec(v, cfg.trim_end_s, true)) { err = "Invalid --end: " + v; return false; }
+            if (!get_val(i, a, v) || !pq::parse_time_us(v, cfg.trim_end_us, true)) { err = "Invalid --end: " + v; return false; }
         } else if (k == "--cut") {
             if (!get_val(i, a, v)) return false;
             size_t pos = 0;
@@ -147,7 +111,7 @@ bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
             cfg.crf = std::atoi(v.c_str()); cfg.crf_set = true;
             if (cfg.crf < 0 || cfg.crf > 51) { err = "--crf must be 0..51"; return false; }
         } else if (k == "--bitrate" || k == "-b") {
-            if (!get_val(i, a, v) || !parse_bitrate(v, cfg.bitrate_bps)) { err = "Invalid --bitrate: " + v; return false; }
+            if (!get_val(i, a, v) || !pq::parse_bitrate_bps(v, cfg.bitrate_bps)) { err = "Invalid --bitrate: " + v; return false; }
         } else if (k == "--codec" || k == "-c") {
             if (!get_val(i, a, v)) return false;
             cfg.codec_set = true;
@@ -166,9 +130,7 @@ bool parse_cli(int argc, char** argv, Config& cfg, std::string& err) {
             if (v != "ultrafast" && v != "superfast" && v != "veryfast" && v != "fast" && v != "medium") { err = "Invalid --preset: " + v; return false; }
             cfg.preset = v; cfg.preset_set = true;
         } else if (k == "--fps") {
-            if (!get_val(i, a, v)) return false;
-            cfg.target_fps = std::atof(v.c_str());
-            if (cfg.target_fps <= 0.0 || cfg.target_fps > 240.0) { err = "Invalid --fps: " + v; return false; }
+            if (!get_val(i, a, v) || !pq::parse_fps_rat(v, cfg.target_fps)) { err = "Invalid --fps: " + v; return false; }
         } else if (k == "--audio") {
             if (!get_val(i, a, v)) return false;
             cfg.audio_set = true;
@@ -228,31 +190,37 @@ bool resolve_geometry(const Config& cfg, const VideoInfo& vi, Geometry& g, std::
         }
 
         if (short_edge > 0) {
-            double sc = (double)short_edge / std::min(g.src_w, g.src_h);
-            g.dst_w = even_clamp((int)std::llround(g.src_w * sc));
-            g.dst_h = even_clamp((int)std::llround(g.src_h * sc));
+            int min_src = std::min(g.src_w, g.src_h);
+            g.dst_w = even_clamp((int)pq::rescale_round(g.src_w, short_edge, min_src));
+            g.dst_h = even_clamp((int)pq::rescale_round(g.src_h, short_edge, min_src));
         } else if (req_w > 0 && req_h <= 0) {
             g.dst_w = even_clamp(req_w);
-            g.dst_h = even_clamp((int)std::llround((double)g.src_h * g.dst_w / g.src_w));
+            g.dst_h = even_clamp((int)pq::rescale_round(g.src_h, g.dst_w, g.src_w));
         } else if (req_h > 0 && req_w <= 0) {
             g.dst_h = even_clamp(req_h);
-            g.dst_w = even_clamp((int)std::llround((double)g.src_w * g.dst_h / g.src_h));
+            g.dst_w = even_clamp((int)pq::rescale_round(g.src_w, g.dst_h, g.src_h));
         } else {
             g.explicit_aspect = true;
             int bw = even_clamp(req_w), bh = even_clamp(req_h);
-            double sc = std::min((double)bw / g.src_w, (double)bh / g.src_h);
+            bool width_lim = ((int64_t)bw * g.src_h <= (int64_t)bh * g.src_w);
+            int fit_w = width_lim ? bw : even_clamp((int)pq::rescale_round(g.src_w, bh, g.src_h));
+            int fit_h = width_lim ? even_clamp((int)pq::rescale_round(g.src_h, bw, g.src_w)) : bh;
             if (cfg.fit == FitMode::Contain) {
-                g.dst_w = even_clamp((int)std::llround(g.src_w * sc));
-                g.dst_h = even_clamp((int)std::llround(g.src_h * sc));
+                g.dst_w = fit_w;
+                g.dst_h = fit_h;
             } else if (cfg.fit == FitMode::Crop) {
                 g.dst_w = bw; g.dst_h = bh;
-                double sar = (double)g.src_w / g.src_h, dar = (double)bw / bh;
-                if (sar > dar) { g.crop_w = std::clamp(even_clamp((int)std::llround(g.src_h * dar)), 2, g.src_w); g.crop_x = ((g.src_w - g.crop_w) / 2) & ~1; }
-                else           { g.crop_h = std::clamp(even_clamp((int)std::llround(g.src_w / dar)), 2, g.src_h); g.crop_y = ((g.src_h - g.crop_h) / 2) & ~1; }
+                if ((int64_t)g.src_w * bh > (int64_t)g.src_h * bw) {
+                    g.crop_w = std::clamp(even_clamp((int)pq::rescale_round(g.src_h, bw, bh)), 2, g.src_w);
+                    g.crop_x = ((g.src_w - g.crop_w) / 2) & ~1;
+                } else {
+                    g.crop_h = std::clamp(even_clamp((int)pq::rescale_round(g.src_w, bh, bw)), 2, g.src_h);
+                    g.crop_y = ((g.src_h - g.crop_h) / 2) & ~1;
+                }
             } else {
                 g.dst_w = bw; g.dst_h = bh;
-                g.pad_w = std::min(bw, even_clamp((int)std::llround(g.src_w * sc)));
-                g.pad_h = std::min(bh, even_clamp((int)std::llround(g.src_h * sc)));
+                g.pad_w = std::min(bw, fit_w);
+                g.pad_h = std::min(bh, fit_h);
                 g.pad_x = ((bw - g.pad_w) / 2) & ~1; g.pad_y = ((bh - g.pad_h) / 2) & ~1;
             }
         }
@@ -275,16 +243,16 @@ bool build_timeline(Config& cfg, DemuxedMedia& m, Timeline& tl, std::string& err
 
     tl.active = true;
     int64_t dur_us = m.vinfo.duration_us;
-    int64_t t0 = std::clamp<int64_t>((int64_t)std::llround(cfg.trim_start_s * 1e6), 0, dur_us);
-    int64_t t1 = (cfg.trim_end_s < 0.0) ? dur_us : std::clamp<int64_t>((int64_t)std::llround(cfg.trim_end_s * 1e6), 0, dur_us);
+    int64_t t0 = std::clamp<int64_t>(cfg.trim_start_us, 0, dur_us);
+    int64_t t1 = (cfg.trim_end_us < 0) ? dur_us : std::clamp<int64_t>(cfg.trim_end_us, 0, dur_us);
     if (t1 <= t0) { err = "Trim range is empty"; return false; }
 
     // --fast-cut copies whole GOPs: trims snap outward, but a cut off the keyframes would leave footage in
     const int64_t tol = cfg.fast_cut ? av_rescale_q(m.vinfo.frame_dur_ticks, m.vinfo.time_base, {1, 1000000}) / 2 : 0;
     std::vector<KeepRange> keep{{t0, t1, 0}};
     for (const auto& c : cfg.cuts) {
-        int64_t cs = std::clamp<int64_t>((int64_t)std::llround(c.start_s * 1e6), 0, dur_us);
-        int64_t ce = (c.end_s < 0.0) ? dur_us : std::clamp<int64_t>((int64_t)std::llround(c.end_s * 1e6), 0, dur_us);
+        int64_t cs = std::clamp<int64_t>(c.start_us, 0, dur_us);
+        int64_t ce = (c.end_us < 0) ? dur_us : std::clamp<int64_t>(c.end_us, 0, dur_us);
         if (ce <= cs) continue;
         if (cfg.fast_cut) {
             int64_t lo = 0, hi = dur_us;
@@ -471,7 +439,7 @@ void print_dry_run(const Config& cfg, const DemuxedMedia& m, const Geometry& g, 
     const char* dst_codec = tl.stream_copy_only ? "copy" : (cfg.codec == OutCodec::HEVC ? "hevc" : "h264");
     const char* mode_s = mode_name(cfg, tl, dual_sps);
     const char* path_s = scale_path_name(g);
-    double src_fps = av_q2d(m.vinfo.fps), dst_fps = (cfg.target_fps > 0.0) ? cfg.target_fps : src_fps;
+    double src_fps = av_q2d(m.vinfo.fps), dst_fps = cfg.has_target_fps() ? pq::to_double(cfg.target_fps) : src_fps;
     double src_dur = m.vinfo.duration_us / 1e6;
     int hw_dec = tl.stream_copy_only ? 0 : 1;
 
